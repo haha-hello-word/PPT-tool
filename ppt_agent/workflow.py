@@ -1,14 +1,22 @@
 """Connect an approved patch to the project candidate lifecycle."""
 
+from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ppt_agent.planner import Planner, PlanningError
+from PIL import Image
+
+from ppt_agent.fonts import family_name
+from ppt_agent.layouts import FONT_NAME
+from ppt_agent.media import Illustration
+from ppt_agent.planner import ApiPlanner, Planner, PlanningError
+from ppt_agent.themes import ThemeName
 
 from ppt_agent.editing import apply_patch
 from ppt_agent.pptx_io import _pending_output, build_deck, inspect_deck
 from ppt_agent.qa import LayoutError, check_generation
-from ppt_agent.schemas import Brief, CheckReport, DeckRepair, DeckSpec, EditScope, Outline, Patch, PatchProposal
+from ppt_agent.schemas import Brief, CheckReport, DeckRepair, DeckSpec, EditScope, Outline, Patch, PatchProposal, VisualQuery
 from ppt_agent.sources import SourceIndex, planning_context, read_series
 from ppt_agent.versions import VersionStore
 
@@ -36,11 +44,13 @@ def start_edit(
         return store.stage(patch, candidate, report), report
 
 
-def plan_outline(planner: Planner, brief: Brief, sources: SourceIndex) -> Outline:
+def plan_outline(
+    planner: Planner, brief: Brief, sources: SourceIndex, *, evidence: list[dict] | None = None,
+) -> Outline:
     outline = planner.ask(
         "outline",
         "按需求页数给出每页标题和一句主旨。材料不支持的事实或数字用 missing 列出，勿编造。",
-        {"brief": brief.model_dump(), "sources": planning_context(sources)},
+        {"brief": brief.model_dump(), "sources": planning_context(sources), "relevant_evidence": evidence or []},
         Outline,
     )
     if len(outline.slides) != brief.slide_count:
@@ -50,7 +60,8 @@ def plan_outline(planner: Planner, brief: Brief, sources: SourceIndex) -> Outlin
 
 def generate_from_outline(
     planner: Planner, outline: Outline, sources: SourceIndex, output: Path, *,
-    font_path: Path, font_index: int = 0,
+    font_path: Path | None, font_index: int = 0,
+    theme: ThemeName | None = None, images: dict[int, Illustration] | None = None,
 ) -> DeckSpec:
     if output.suffix.lower() != ".pptx":
         raise ValueError("输出文件必须使用 .pptx 扩展名")
@@ -60,24 +71,29 @@ def generate_from_outline(
         "按已确认大纲生成演示文稿，保持页数、顺序和标题。每页正文简明，保留缺失信息提示。"
         "布局为 cover、bullets、two_columns 或 column_chart。图表只能绑定 CSV 列。"
         "材料支持的关键结论尽量附 evidence，须使用给出的材料 ID、摘要及真实行号。",
-        {"outline": outline.model_dump(), "sources": materials},
+        {"outline": outline.model_dump(), "sources": materials, "preferred_theme": theme},
         DeckSpec,
     )
     if [slide.title for slide in spec.slides] != [page.title for page in outline.slides]:
         raise PlanningError("生成结果改变了已确认大纲的页数、顺序或标题")
+    if theme is not None:
+        spec.theme = theme
+    selected_font = family_name(font_path, font_index) if font_path is not None else FONT_NAME
     with _pending_output(output) as candidate:
         for attempt in range(3):
-            build_deck(spec, sources, candidate)
+            build_deck(spec, sources, candidate, images=images, font_name=selected_font)
             snapshot = inspect_deck(candidate)
             try:
                 if len(snapshot.slides) != len(outline.slides):
                     raise ValueError("导出的文稿页数与大纲不符")
-                for slide, source in zip(snapshot.slides, spec.slides, strict=True):
+                for page, (slide, source) in enumerate(zip(snapshot.slides, spec.slides, strict=True), 1):
                     title = next((shape.text for shape in slide.shapes if shape.name == "title"), None)
                     charts = [shape.chart_series for shape in slide.shapes if shape.kind == "chart"]
                     expected = [read_series(sources, source.chart)] if source.chart else []
                     if title != source.title or charts != expected:
                         raise ValueError("读回的标题或原生图表内容与生成计划不一致")
+                    if (images and page in images) and not any(s.kind == "picture" for s in slide.shapes):
+                        raise ValueError(f"第 {page} 页配图没有写入导出文件")
                 check_generation(snapshot, font_path, font_index)
                 return spec
             except LayoutError as exc:
@@ -157,3 +173,43 @@ def propose_edit(
             context["findings"] = [finding.model_dump() for finding in exc.findings]
             context["previous_proposal"] = proposal.model_dump(mode="json")
     raise RuntimeError("改稿流程未返回结果")
+
+
+def suggest_visual_query(planner: Planner, outline: Outline, page: int, topic: str) -> str:
+    if not 1 <= page <= len(outline.slides):
+        raise ValueError("请选择需要配图的页面")
+    result = planner.ask(
+        "visual_query",
+        "给 Wikimedia Commons 提供一条简短的真实图片检索关键词，优先用英文。"
+        "围绕该页的具体对象、设备或场景。省略标题中的数字、人名和敏感标识。",
+        {"topic": topic, "page": outline.slides[page - 1].model_dump()},
+        VisualQuery,
+    )
+    return result.query
+
+
+
+def describe_material_images(planner: Planner, sources: SourceIndex) -> SourceIndex:
+    pictures = {name: source.illustration for name, source in sources.items() if source.illustration}
+    if not pictures:
+        return sources
+    if not isinstance(planner, ApiPlanner):
+        raise PlanningError("识别图片素材需要选择支持视觉输入的在线模型")
+    if len(pictures) > 6:
+        raise PlanningError("一次可识别 1 至 6 张图片，请分组导入更多图片")
+    payload = {}
+    for name, artwork in pictures.items():
+        with Image.open(BytesIO(artwork.png)) as image:
+            image.thumbnail((1280, 1280))
+            stream = BytesIO()
+            image.save(stream, format="PNG")
+        payload[name] = stream.getvalue()
+    observations = planner.describe_images(payload).observations
+    by_name = {item.material_id: item.description for item in observations}
+    if by_name.keys() != pictures.keys() or len(observations) != len(pictures):
+        raise PlanningError("模型返回的图片描述与所选文件无法对应")
+    return {
+        name: replace(source, text=f"{source.text}\n[模型对图片的观察，需人工核对] {by_name[name]}")
+        if name in by_name else source
+        for name, source in sources.items()
+    }

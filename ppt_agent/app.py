@@ -1,7 +1,6 @@
 """Tkinter workbench for planning, editing, and versioned PPTX export."""
 
 from concurrent.futures import ThreadPoolExecutor
-import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -12,11 +11,16 @@ from uuid import uuid4
 from PIL import ImageTk
 
 from ppt_agent import workflow
+from ppt_agent.dialogs import ImageDialog, open_model_dialog, open_theme_dialog
+from ppt_agent.fonts import discover_font, family_name, select_index
+from ppt_agent.mcp_tools import ToolError, call_tools
+from ppt_agent.retrieval import rank_passages
 from ppt_agent.planner import ApiPlanner, ReplayPlanner
 from ppt_agent.pptx_io import _pending_output, inspect_deck
 from ppt_agent.qa import make_preview
 from ppt_agent.schemas import Brief, CheckReport, EditScope, ObjectRef
-from ppt_agent.sources import load_sources
+from ppt_agent.sources import SOURCE_EXTENSIONS, load_sources, planning_context
+from ppt_agent.themes import THEMES, recommend_theme
 from ppt_agent.versions import VersionStore
 
 
@@ -46,11 +50,17 @@ class Workbench:
 
         self.mode = tk.StringVar(value="离线回放")
         self.replay_file = tk.StringVar(value=str(FIXTURES / "agent_replay.json"))
-        default_font = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
-        self.font_path = tk.StringVar(value=os.getenv("PPT_AGENT_FONT", str(default_font) if default_font.exists() else ""))
-        self.font_index = tk.StringVar(
-            value=os.getenv("PPT_AGENT_FONT_INDEX", "2" if self.font_path.get() == str(default_font) else "0")
-        )
+        selected_font = discover_font()
+        self.font_path = tk.StringVar(value=str(selected_font[0]) if selected_font else "")
+        self.font_index = tk.StringVar(value=str(selected_font[1]) if selected_font else "0")
+        self.online_planner = None
+        self.read_pictures = tk.BooleanVar(value=False)
+        self.theme_choice = tk.StringVar(value="自动匹配")
+        self.theme_keyword = tk.StringVar()
+        self.theme_status = tk.StringVar(value="自动匹配")
+        self.effective_theme = None
+        self.illustrations = {}
+        self.page_label = tk.StringVar(value="0 / 0")
         self.status = tk.StringVar(value="可加载问卷样例，或选择材料和模型")
         self.materials = tk.StringVar(value="尚未选择材料")
         self.project_label = tk.StringVar(value="尚未打开项目")
@@ -77,7 +87,9 @@ class Workbench:
         ttk.Label(toolbar, text="模型").pack(side="left")
         ttk.Combobox(toolbar, textvariable=self.mode, values=("离线回放", "在线模型"),
                      state="readonly", width=9).pack(side="left", padx=5)
-        ttk.Button(toolbar, text="选择回放", command=self.choose_replay).pack(side="left")
+        ttk.Button(toolbar, text="模型设置…", command=lambda: open_model_dialog(self)).pack(side="left")
+        ttk.Button(toolbar, text="回放文件…", command=self.choose_replay).pack(side="left")
+        ttk.Button(toolbar, text="Agent 能力", command=self.show_capabilities).pack(side="left", padx=4)
         ttk.Button(toolbar, text="选择中文字体", command=self.choose_font).pack(side="left", padx=6)
         ttk.Label(toolbar, text="字体索引").pack(side="left")
         ttk.Entry(toolbar, textvariable=self.font_index, width=3).pack(side="left", padx=4)
@@ -103,10 +115,22 @@ class Workbench:
         self.pages = ttk.Combobox(navigation, state="readonly", width=7)
         self.pages.pack(side="left", padx=5)
         self.pages.bind("<<ComboboxSelected>>", lambda _: self.refresh_view())
-        ttk.Label(navigation, text="近似预览，最终效果以 PowerPoint 为准").pack(side="left", padx=8)
+        self.back_page = ttk.Button(navigation, text="上一页", command=lambda: self.turn_page(-1))
+        self.next_page = ttk.Button(navigation, text="下一页", command=lambda: self.turn_page(1))
+        self.back_page.pack(side="left", padx=(4, 2))
+        ttk.Label(navigation, textvariable=self.page_label, width=7, anchor="center").pack(side="left")
+        self.next_page.pack(side="left", padx=2)
+        self.overview = ttk.Button(navigation, text="页面总览", command=self.show_overview)
+        self.overview.pack(side="left", padx=8)
+        ttk.Label(navigation, text="近似预览").pack(side="left")
+        for button in (self.back_page, self.next_page, self.overview):
+            button.state(["disabled"])
+        self.root.bind("<Prior>", lambda _: self.turn_page(-1))
+        self.root.bind("<Next>", lambda _: self.turn_page(1))
         preview_area = ttk.Frame(view)
         preview_area.pack(fill="x", pady=10)
         self.preview_labels = []
+        self.preview_holders = []
         for column, label in enumerate(("当前文稿或原版", "候选版本")):
             holder = ttk.Labelframe(preview_area, text=label, padding=4, height=265, width=160)
             holder.grid(row=0, column=column, sticky="nsew", padx=3)
@@ -115,6 +139,7 @@ class Workbench:
             item = ttk.Label(holder, anchor="center")
             item.pack(fill="both", expand=True)
             self.preview_labels.append(item)
+            self.preview_holders.append(holder)
         preview_area.bind("<Configure>", lambda _: self.draw_previews())
         ttk.Label(view, text="改动与检查结果").pack(anchor="w", pady=(10, 2))
         self.report = tk.Text(view, height=12, width=48, wrap="word", state="disabled")
@@ -132,10 +157,17 @@ class Workbench:
             var = tk.StringVar(value=default)
             self.brief_vars[key] = var
             ttk.Entry(tab, textvariable=var, width=33).pack(fill="x", pady=(0, 6))
+        options = ttk.Frame(tab)
+        options.pack(fill="x", pady=(2, 6))
+        ttk.Button(options, text="风格…", command=lambda: open_theme_dialog(self)).pack(side="left")
+        ttk.Button(options, text="配图…", command=self.open_images).pack(side="left", padx=4)
+        ttk.Label(options, textvariable=self.theme_status).pack(side="left", padx=4)
         ttk.Button(tab, text="加载问卷演示材料", command=self.load_demo).pack(fill="x", pady=2)
+        ttk.Checkbutton(tab, text="在线识别所选图片内容", variable=self.read_pictures).pack(anchor="w", pady=2)
         ttk.Button(tab, text="生成大纲", command=self.plan).pack(fill="x", pady=2)
         self.outline_view = tk.Text(tab, width=31, height=13, wrap="word", state="disabled")
         self.outline_view.pack(fill="both", expand=True, pady=6)
+        self.outline_view.bind("<Double-1>", self.jump_from_outline)
         ttk.Button(tab, text="确认大纲并生成候选 PPT", command=self.generate, style="Primary.TButton").pack(fill="x", pady=2)
         ttk.Button(tab, text="确认候选并保存为项目", command=self.save_draft).pack(fill="x", pady=2)
 
@@ -208,12 +240,20 @@ class Workbench:
     def choose_font(self):
         file = filedialog.askopenfilename(filetypes=[("字体", "*.ttf *.otf *.ttc")])
         if file:
+            try:
+                index = select_index(Path(file))
+            except ValueError as exc:
+                self._error(exc)
+                return
             self.font_path.set(file)
-            self.font_index.set("0")
+            self.font_index.set(str(index))
             self.refresh_view()
 
     def choose_materials(self):
-        files = filedialog.askopenfilenames(filetypes=[("课程材料", "*.md *.txt *.csv")])
+        files = filedialog.askopenfilenames(filetypes=[
+            ("课程材料及图片", " ".join("*" + ext for ext in sorted(SOURCE_EXTENSIONS))),
+            ("所有文件", "*"),
+        ])
         if files:
             self._set_materials([Path(file) for file in files])
 
@@ -225,6 +265,7 @@ class Workbench:
         if self.busy:
             return
         self.mode.set("离线回放")
+        self.read_pictures.set(False)
         self.replay_file.set(str(FIXTURES / "agent_replay.json"))
         self.brief_vars["topic"].set("课程数据整理工具调研")
         self.brief_vars["slide_count"].set("6")
@@ -233,16 +274,59 @@ class Workbench:
     def _planner(self):
         if self.mode.get() == "离线回放":
             return ReplayPlanner.load(Path(self.replay_file.get()))
-        return ApiPlanner.from_environment()
+        return self.online_planner or ApiPlanner.from_environment()
 
     def _font(self):
-        font = Path(self.font_path.get())
+        path = self.font_path.get()
+        if not path:
+            return {"font_path": None, "font_index": 0}
+        font = Path(path)
         if not font.is_file():
-            raise ValueError("请选择 Noto Sans CJK SC 中文字体文件")
-        index = int(self.font_index.get())
-        if index < 0:
-            raise ValueError("字体索引须大于或等于零")
+            return {"font_path": None, "font_index": 0}
+        try:
+            index = int(self.font_index.get())
+            family_name(font, index)
+        except (OSError, ValueError):
+            index = select_index(font)
         return {"font_path": font, "font_index": index}
+
+    def set_theme(self, label, keyword):
+        self.theme_choice.set(label)
+        self.theme_keyword.set(keyword)
+        self.effective_theme = None
+        theme = self._theme(self.brief_vars["topic"].get())
+        self.theme_status.set(THEMES[theme].label)
+        if self.draft:
+            self.status.set("已调整风格，重新生成候选后预览效果")
+            self.draft = None
+
+    def _theme(self, topic):
+        explicit = next((name for name, item in THEMES.items() if item.label == self.theme_choice.get()), None)
+        return explicit or self.effective_theme or recommend_theme(topic, self.theme_keyword.get())
+
+    def open_images(self):
+        if self.busy:
+            return
+        if self.outline is None:
+            self.status.set("先生成大纲，再为具体页面配图")
+            return
+        ImageDialog(self)
+
+    def set_illustration(self, page, artwork):
+        if artwork is None:
+            self.illustrations.pop(page, None)
+        else:
+            self.illustrations[page] = artwork
+        self.draft = None
+        self.status.set(f"第 {page} 页配图已调整，可生成候选")
+
+    def show_capabilities(self):
+        messagebox.showinfo("Agent 能力", (
+            "知识库：本地材料索引，按关键词检索段落及行号；SQLite 保存项目、补丁和版本。\n\n"
+            "内置 MCP（stdio）：主题建议、材料证据检索、Wikimedia 图片搜索。\n\n"
+            "本地工具：PPTX 原生导出、样式与排版检查、差异验证、候选确认和撤销。\n\n"
+            "模型：DeepSeek 或兼容 API。选择在线模型才会向该服务发送文本摘录。"
+        ), parent=self.root)
 
     def plan(self):
         if self.busy:
@@ -253,12 +337,37 @@ class Workbench:
             if not self.paths:
                 raise ValueError("请先选择材料")
             sources, planner = load_sources(self.paths), self._planner()
+            if (isinstance(planner, ReplayPlanner) and Path(self.replay_file.get()).resolve() ==
+                (FIXTURES / "agent_replay.json").resolve() and
+                (brief.topic != "课程数据整理工具调研" or set(sources) != {"notes", "survey_v1"})):
+                raise ValueError("当前回放对应问卷样例。自己的材料请选择「模型设置…」接入在线模型")
         except Exception as exc:
             self._error(exc)
             return
 
-        def done(outline):
-            self.outline = (outline, sources, planner)
+        keyword = self.theme_keyword.get()
+        use_vision = self.read_pictures.get()
+
+        def work():
+            evidence_sources = workflow.describe_material_images(planner, sources) if use_vision else sources
+            materials = planning_context(evidence_sources)
+            try:
+                selected, evidence = call_tools([
+                    ("recommend_ppt_theme", {"topic": brief.topic, "keyword": keyword}),
+                    ("find_ppt_evidence", {"query": brief.topic, "materials": materials}),
+                ])
+                theme = selected["theme"]
+                matches = evidence["matches"]
+            except ToolError:
+                theme = recommend_theme(brief.topic, keyword)
+                matches = rank_passages(brief.topic, materials)
+            return workflow.plan_outline(planner, brief, evidence_sources, evidence=matches), theme, evidence_sources
+
+        def done(result):
+            outline, self.effective_theme, evidence_sources = result
+            self.outline = (outline, evidence_sources, planner)
+            self.illustrations.clear()
+            self.theme_status.set(THEMES[self._theme(brief.topic)].label)
             self.draft = None
             lines = [f"{i}. {p.title}\n{p.message}" for i, p in enumerate(outline.slides, 1)]
             if outline.missing:
@@ -266,7 +375,7 @@ class Workbench:
             self._text(self.outline_view, "\n\n".join(lines))
             self.status.set("大纲待确认")
 
-        self._submit("正在规划大纲…", lambda: workflow.plan_outline(planner, brief, sources), done)
+        self._submit("正在检索材料并规划大纲…", work, done)
 
     def generate(self):
         if self.busy or self.outline is None:
@@ -277,16 +386,22 @@ class Workbench:
             self._error(exc)
             return
         outline, sources, planner = self.outline
+        if isinstance(planner, ReplayPlanner):
+            planner = ReplayPlanner.load(Path(self.replay_file.get()))
+        theme = self._theme(self.brief_vars["topic"].get())
+        artwork = dict(self.illustrations)
         output = Path(self.temp.name) / f"{uuid4().hex}.pptx"
 
         def done(snapshot):
             self.draft = output
             self._display(None, snapshot)
-            self._text(self.report, "已通过当前字体下的排版检查。请浏览各页，再确认保存。")
+            verdict = ("已通过当前字体下的排版检查。" if font["font_path"] else
+                       "未找到可用的本地字体，已完成结构检查。可翻页查看文字，或选择字体以显示图形预览。")
+            self._text(self.report, verdict + f" 共 {len(snapshot.slides)} 页。用「上一页」「下一页」或「页面总览」浏览。")
             self.status.set("生成候选等待确认")
 
         def work():
-            workflow.generate_from_outline(planner, outline, sources, output, **font)
+            workflow.generate_from_outline(planner, outline, sources, output, theme=theme, images=artwork, **font)
             return inspect_deck(output)
 
         self._submit("正在生成并检查 PPT…", work, done)
@@ -337,6 +452,13 @@ class Workbench:
 
     def _display(self, before, after, page=0):
         self.before, self.after = before, after
+        original, candidate = self.preview_holders
+        if before is None:
+            original.grid_remove()
+            candidate.grid_configure(column=0, columnspan=2)
+        else:
+            original.grid()
+            candidate.grid_configure(column=1, columnspan=1)
         size = len((before or after).slides)
         self.pages["values"] = list(range(1, size + 1))
         self.pages.current(min(max(0, page), size - 1))
@@ -346,6 +468,11 @@ class Workbench:
         index = self.pages.current()
         if index < 0:
             return
+        total = len(self.pages["values"])
+        self.page_label.set(f"{index + 1} / {total}")
+        self.back_page.state(["!disabled" if index > 0 else "disabled"])
+        self.next_page.state(["!disabled" if index < total - 1 else "disabled"])
+        self.overview.state(["!disabled"])
         self.objects.delete(0, "end")
         if self.before is not None:
             for shape in self.before.slides[index].shapes:
@@ -358,13 +485,21 @@ class Workbench:
         if index < 0:
             return
         self.images = []
+        try:
+            settings = self._font()
+        except (OSError, ValueError):
+            settings = {"font_path": None, "font_index": 0}
         for label, snapshot in zip(self.preview_labels, (self.before, self.after), strict=True):
             if snapshot is None:
                 label.configure(image="", text="—")
                 continue
             try:
                 page = snapshot.slides[index]
-                preview, _ = make_preview(snapshot, page.slide_id, **self._font())
+                if settings["font_path"] is None:
+                    lines = [s.text for s in page.shapes if s.text]
+                    label.configure(image="", text="\n".join(lines)[:340], wraplength=max(160, label.winfo_width() - 12))
+                    continue
+                preview, _ = make_preview(snapshot, page.slide_id, **settings)
                 width = label.winfo_width()
                 preview.thumbnail((max(1, width - 8) if width > 1 else 360, 236))
                 image = ImageTk.PhotoImage(preview)
@@ -372,6 +507,59 @@ class Workbench:
                 label.configure(image=image, text="")
             except (OSError, ValueError) as exc:
                 label.configure(image="", text=f"预览不可用\n{exc}")
+
+    def turn_page(self, offset):
+        index = self.pages.current() + offset
+        if 0 <= index < len(self.pages["values"]):
+            self.pages.current(index)
+            self.refresh_view()
+
+    def jump_from_outline(self, event):
+        if not self.pages["values"]:
+            return
+        line = int(self.outline_view.index(f"@{event.x},{event.y}").split(".")[0])
+        lines = self.outline_view.get("1.0", f"{line}.end").splitlines()
+        for item in reversed(lines):
+            number, separator, _ = item.partition(". ")
+            if separator and number.isdecimal() and 1 <= int(number) <= len(self.pages["values"]):
+                self.pages.current(int(number) - 1)
+                self.refresh_view()
+                return
+
+    def show_overview(self):
+        snapshot = self.after or self.before
+        if snapshot is None:
+            return
+        window = tk.Toplevel(self.root)
+        window.title(f"页面总览 · {len(snapshot.slides)} 页")
+        window.transient(self.root)
+        container = ttk.Frame(window, padding=10)
+        container.pack()
+        photos = []
+        try:
+            settings = self._font()
+        except (OSError, ValueError):
+            settings = {"font_path": None}
+
+        def jump(page):
+            self.pages.current(page)
+            self.refresh_view()
+            window.destroy()
+
+        for page, slide in enumerate(snapshot.slides):
+            title = next((shape.text for shape in slide.shapes if shape.name == "title" and shape.text), "幻灯片")
+            image = None
+            if settings["font_path"]:
+                try:
+                    raster, _ = make_preview(snapshot, slide.slide_id, **settings)
+                    raster.thumbnail((210, 120))
+                    image = ImageTk.PhotoImage(raster)
+                    photos.append(image)
+                except (OSError, ValueError):
+                    pass
+            ttk.Button(container, text=f"{page + 1}. {title[:21]}", image=image, compound="top",
+                       command=lambda i=page: jump(i)).grid(row=page // 3, column=page % 3, padx=4, pady=4, sticky="nsew")
+        window.preview_images = photos
 
     def edit(self):
         if self.busy or self.store is None:

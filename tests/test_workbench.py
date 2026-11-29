@@ -76,3 +76,42 @@ def test_tk_workbench_offline_generate_edit_export_and_undo(monkeypatch, tmp_pat
         assert app.store.active()[0] == original
     finally:
         app.close()
+
+
+def test_page_navigation_without_local_font(monkeypatch):
+    monkeypatch.setattr("ppt_agent.app.discover_font", lambda: None)
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    app = Workbench(root)
+
+    def fail(exc):
+        pytest.fail(str(exc))
+
+    monkeypatch.setattr(app, "_error", fail)
+    try:
+        root.update()
+        app.load_demo()
+        app.plan()
+        _wait(app)
+        app.set_theme("自动匹配", "节能减排")
+        app.generate()
+        _wait(app)
+        assert app.after.slides[0].background == (25, 91, 60)
+        assert app.page_label.get() == "1 / 6"
+        assert "课程数据整理工具调研" in app.preview_labels[1]["text"]
+        for i in range(2, 7):
+            app.next_page.invoke()
+            assert app.page_label.get() == f"{i} / 6"
+        assert app.next_page.instate(["disabled"])
+        app.back_page.invoke()
+        assert app.page_label.get() == "5 / 6"
+        app.show_overview()
+        window = next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+        choices = window.winfo_children()[0].winfo_children()
+        assert len(choices) == 6
+        choices[3].invoke()
+        assert app.page_label.get() == "4 / 6"
+    finally:
+        app.close()

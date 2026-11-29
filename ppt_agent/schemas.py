@@ -2,7 +2,9 @@
 
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PrivateAttr, StringConstraints, model_validator
+
+from ppt_agent.themes import RGB, ThemeName
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -69,18 +71,20 @@ class SlideSpec(Contract):
 
 
 class DeckSpec(Contract):
-    theme: Literal["course"] = "course"
+    theme: ThemeName = "course"
     slides: list[SlideSpec] = Field(min_length=4, max_length=10)
 
 
 class ShapeSnapshot(Contract):
     shape_id: int
     name: str
-    kind: Literal["text", "chart", "other"]
+    kind: Literal["text", "chart", "picture", "other"]
     bounds_emu: tuple[int, int, int, int]
     text: str | None = None
     font_name: str | None = None
     font_size_pt: float | None = None
+    color: RGB | None = None
+    image_sha256: str | None = None
     chart_type: str | None = None
     chart_series: ChartSeries | None = None
 
@@ -88,12 +92,14 @@ class ShapeSnapshot(Contract):
 class SlideSnapshot(Contract):
     slide_id: int
     shapes: list[ShapeSnapshot]
+    background: RGB | None = None
 
 
 class DeckSnapshot(Contract):
     width_emu: int
     height_emu: int
     slides: list[SlideSnapshot]
+    _images: dict[str, bytes] = PrivateAttr(default_factory=dict)
 
 
 SHA256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -217,3 +223,16 @@ class SlideRevision(Contract):
 
 class DeckRepair(Contract):
     revisions: list[SlideRevision] = Field(min_length=1)
+
+ 
+class VisualQuery(Contract):
+    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)]
+
+
+class ImageObservation(Contract):
+    material_id: Text
+    description: Text
+
+
+class ImageObservations(Contract):
+    observations: list[ImageObservation] = Field(min_length=1, max_length=6)

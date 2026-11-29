@@ -1,43 +1,66 @@
-# 纯 Python PPT Agent
+# 纯 Python PPT Agent 0.2
 
-将 Markdown、TXT 和 CSV 整理成原生可编辑的 PowerPoint 文稿。改稿时选定对象和字段，Agent 提议补丁，应用检查候选文件并展示差异，确认后保存为新版本。
+从课程材料生成原生可编辑的 PowerPoint。在工作台选择风格和图片，逐页预览候选。改稿时先选定允许编辑的对象，检查修改差异，再确认版本或撤销。
 
-## 启动
+## 更新与启动
 
-需要 Python 3.12 或更新版本，以及 Tkinter。用 `python -m tkinter` 检查桌面组件。项目使用 Noto Sans CJK SC。演示电脑安装同款字体有助于减少 PowerPoint 与近似预览的显示差异。
-
-在项目根目录运行：
+解压新版到新目录。在项目根目录用 Python 3.12 或更新版本运行：
 
 ```sh
 python -m pip install -e .
 python -m ppt_agent.app
 ```
 
-## 五分钟离线体验
+Tkinter 是桌面界面组件，可用 `python -m tkinter` 检查。Linux 通常通过系统的 `python3-tk` 软件包安装它。Windows 会优先查找系统字体中的微软雅黑、等线、黑体和宋体。macOS 和 Linux 也有常见字体的自动查找路径。需要指定字体时，使用「选择中文字体」。选择 TTC 文件会自动选择合适的字体索引。若系统找不到可用字体，仍可生成有可编辑对象的 PPTX，翻页预览会先显示逐页文字。
 
-1. 选择「离线回放」，点击「加载问卷演示材料」，再点击「生成大纲」。
-2. 如需设置字体，选择 Noto Sans CJK SC 的字体文件。独立 `.otf` 的索引用 0。Linux 常见的 `NotoSansCJK-Regular.ttc` 中 SC 索引用 2。工作台会自动识别常见 Linux 路径。
-3. 确认大纲并生成候选。浏览 6 页，确认保存到一个新项目目录。
-4. 在「改稿与版本」页签选择第 4 页，用 Ctrl 或 Cmd 同时选中标题和图表。添加材料 `evals/fixtures/survey_v2.csv`，输入「只更新第 4 页的标题和图表」，生成改稿候选。
-5. 查看预览与差异，确认候选，导出当前 PPTX。可以用「撤销」切回父版本，也可以从历史列表切回已确认的改稿。
+原有项目保存在各自的项目文件夹，可直接用新版的「打开项目」打开。转移项目时复制整个项目目录，其中包括 SQLite 数据库和历史 PPTX。
 
-回放使用随包提供的固定模型响应。初次生成和初次改稿均包含一条已知会溢出的提案，应用会实际执行检查和局部修订。自定义回放可用「选择回放」加载同结构的 JSON。
+## 六页离线体验
 
-## 用自己的材料
+1. 选择「离线回放」，点击「加载问卷演示材料」和「生成大纲」。
+2. 在左侧点击「风格…」，选择蓝色科技、学术答辩、绿色低碳、商务汇报或简洁课程。「自动匹配」先看风格关键词，再看主题。输入“节能减排”可匹配绿色低碳。
+3. 可在左侧「配图…」选择目标页，导入本地图片，或搜索 Wikimedia Commons 的图片。选择结果并预览后点击「采用到所选页面」。仅联网搜索和下载网络图片时需要网络，加载本地图片可以离线操作。
+4. 点击「确认大纲并生成候选 PPT」。使用「上一页」「下一页」、页码下拉框，或点击「页面总览」查看全部 6 张缩略图。双击左侧生成大纲中的条目也能跳页。
+5. 确认并保存为项目。选第 4 页，选中标题和图表，载入 `evals/fixtures/survey_v2.csv`，生成改稿候选。确认后导出 PPTX，也可通过「撤销」或「历史版本」切换。
 
-向支持 `/chat/completions` 和 JSON 响应模式的模型服务申请凭据。启动前在同一终端设置以下环境变量，再在界面切换「在线模型」。在线规划会将选定材料的文本摘录、任务参数与所选对象内容发送到配置的服务。
+离线回放是固定的问卷演示。样例故意触发一次初稿和一次改稿的文字溢出，Agent 依据检查结果修订后交付。
 
-| 变量 | 值 |
+## 使用自己的材料和 DeepSeek
+
+从「模型设置…」选择 **DeepSeek**，填入密钥，应用后使用「在线模型」。预设地址为 `https://api.deepseek.com`，模型为 `deepseek-flash`。也可选择「兼容 API」，填写支持 Chat Completions 和 JSON 输出的 HTTPS 地址、模型和密钥。配置密钥只保留在当前会话内。DeepSeek 的接口及可用模型见官方文档。 [JSON 输出](https://api-docs.deepseek.com/guides/json_mode/) · [模型列表](https://api-docs.deepseek.com/quick_start/pricing/)
+
+「选择材料」支持 Markdown、TXT、CSV、DOCX、带文本层的 PDF 和已有 PPTX，也可选择 PNG、JPEG、WebP、GIF、BMP、TIFF。DOCX 导入段落和表格文字。PDF 导入可提取文字，扫描 PDF 需要先 OCR。GIF 取首帧，图片保留宽高比。
+
+在线规划会向所选模型服务发送文字摘录和任务参数。勾选「在线识别所选图片内容」时，所选原始图片的缩小副本也会发给支持视觉的模型，识别描述会参与大纲规划。每次最多 6 张，模型识别出的文字和数据需人工核对。使用内置 DeepSeek Flash 或支持图像输入的兼容模型。 [DeepSeek 图片输入](https://api-docs.deepseek.com/guides/vision/)
+
+联网配图使用 Wikimedia Commons。在线模式的「按大纲推荐并搜索」由模型为当前页推荐检索词，再实际搜索。预览结果附作者和许可证。仅采用图片后才写入文稿，PPT 页内保留出处，备注保存原图来源与许可链接。使用图片前可点开原始文件页核对。 [Wikimedia MediaWiki 图像信息接口](https://www.mediawiki.org/wiki/API:Imageinfo)
+
+若要在启动时使用环境变量，可设置：
+
+| 变量 | 用途 |
 | --- | --- |
-| `PPT_AGENT_BASE_URL` | 服务提供方的 HTTPS API 根地址，通常以 `/v1` 结尾 |
-| `PPT_AGENT_MODEL` | 服务提供方的模型 ID |
-| `PPT_AGENT_API_KEY` | API 密钥 |
-| `PPT_AGENT_FONT` | 可选，中文字体文件的路径 |
-| `PPT_AGENT_FONT_INDEX` | 可选，字体集合索引 |
+| `PPT_AGENT_PROVIDER=deepseek` | 启用 DeepSeek 地址与默认模型 |
+| `DEEPSEEK_API_KEY` | DeepSeek 密钥 |
+| `PPT_AGENT_BASE_URL`、`PPT_AGENT_MODEL`、`PPT_AGENT_API_KEY` | 自定义兼容服务或覆盖预设 |
+| `PPT_AGENT_FONT`、`PPT_AGENT_FONT_INDEX` | 可选，本地字体路径和集合索引 |
 
-首版支持 4 至 10 页、一个主题、封面/要点/双栏/柱状图四类布局。CSV 图表使用一列类别和一列数值。已有外部 PPTX 可以导入并修改普通文本框中唯一匹配的单格式文字。应用生成的 PPTX 还支持移动、缩放和更新原生柱状图。
+## Agent 框架与 MCP
 
-改稿项目目录包含 SQLite 记录以及当前和历史 PPTX。转移项目时复制整个项目目录。导出的独立 PPTX 可直接交给 PowerPoint。
+```text
+本地材料 → 文本与图片索引 → 关键词检索和来源定位 → 结构化大纲
+大纲 + 用户选择的风格与配图 → 原生 PPTX → 读回检查 → 定点修订
+改稿授权 + 补丁 → 候选与差异 → 用户确认 → SQLite 历史与撤销
+```
+
+| 部件 | 实现 |
+| --- | --- |
+| 知识库 | 本地材料索引。按词与中文字组检索文本，保留材料 ID、文件摘要和行号。CSV 数值由 Python 读取并核对 |
+| 项目存储 | SQLite 记录活动版本、候选、补丁和差异。PPTX 版本文件保存在项目目录 |
+| 模型 | DeepSeek Flash 或兼容 API 提议大纲、修改和关键词。离线回放提供固定响应 |
+| 生成与检查 | python-pptx 写入原生文字、图表和图片，Pillow 做近似预览和字体测量，补丁执行器校验编辑范围 |
+| MCP | Python SDK 的 stdio 客户端连接内置服务。大纲阶段调用主题建议和材料检索，配图阶段调用 Wikimedia 搜索 |
+
+内置 MCP 服务可单独运行，命令为 `python -m ppt_agent.mcp_server`。其三个工具为 `recommend_ppt_theme`、`find_ppt_evidence` 和 `search_slide_images`。工作台的「Agent 能力」也会显示当前能力。 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
 
 ## 验证
 
@@ -48,10 +71,10 @@ python -m ppt_agent --help
 python -m ppt_agent project --help
 ```
 
-在常见 Linux 字体路径下可以直接运行离线复现，输出生成前后的 PPTX 路径和结构差异：
+Linux 终端的离线生成与改稿样例：
 
 ```sh
 python -m evals.agent_demo demo --font /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc --font-index 2
 ```
 
-将 CLI 示例中的字体路径和索引换成演示电脑上的值。桌面集成测试需要 Tk 显示及测试字体。模型适配器测试用模拟的 HTTP 响应验证协议。实际演示前，在 PowerPoint 打开导出的文件并编辑一个标题和原生图表数据，同时核对中文布局。
+桌面集成测试需要 Tk 显示及测试字体。Windows 办公字体识别使用模拟字体目录测试。在线模型适配器用模拟 HTTP 响应测试。请在 PowerPoint 中打开导出的文稿核对最终字体显示和图表数据。

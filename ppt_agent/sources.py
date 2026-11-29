@@ -3,9 +3,10 @@
 import csv
 from dataclasses import dataclass
 from hashlib import sha256
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 
+from ppt_agent.media import IMAGE_EXTENSIONS, Illustration, normalize_image
 from ppt_agent.schemas import ChartBinding, ChartSeries, SourceRef
 
 
@@ -14,20 +15,74 @@ class Source:
     path: Path
     digest: str
     text: str
+    illustration: Illustration | None = None
 
 
 type SourceIndex = dict[str, Source]
 
 
+TEXT_EXTENSIONS = {".md", ".txt", ".csv", ".docx", ".pdf", ".pptx"}
+SOURCE_EXTENSIONS = TEXT_EXTENSIONS | IMAGE_EXTENSIONS
+
+
+def _extract_text(raw: bytes, suffix: str) -> str:
+    if suffix == ".docx":
+        from docx import Document
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
+
+        document = Document(BytesIO(raw))
+        lines = []
+        for item in document.iter_inner_content():
+            if isinstance(item, Paragraph) and item.text.strip():
+                lines.append(item.text)
+            elif isinstance(item, Table):
+                lines.extend(" | ".join(cell.text for cell in row.cells) for row in item.rows)
+        return "\n".join(lines)
+    if suffix == ".pdf":
+        from pypdf import PdfReader
+
+        reader = PdfReader(BytesIO(raw))
+        pages = [(number, page.extract_text() or "") for number, page in enumerate(reader.pages, 1)]
+        if not any(text.strip() for _, text in pages):
+            raise ValueError("PDF 没有可提取文字。请先 OCR，或另行提供文字材料")
+        return "\n".join(f"[PDF 第 {number} 页]\n{text}" for number, text in pages)
+    if suffix == ".pptx":
+        from pptx import Presentation
+
+        deck = Presentation(BytesIO(raw))
+        return "\n".join(
+            f"[原 PPT 第 {number} 页]\n" + "\n".join(s.text_frame.text for s in slide.shapes if s.has_text_frame)
+            for number, slide in enumerate(deck.slides, 1)
+        )
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("gb18030")
+
+
 def load_sources(paths: list[Path]) -> SourceIndex:
     index: SourceIndex = {}
     for path in paths:
-        if path.suffix.lower() not in {".md", ".txt", ".csv"}:
+        suffix = path.suffix.lower()
+        if suffix not in SOURCE_EXTENSIONS:
             raise ValueError(f"不支持的材料格式：{path.name}")
         if path.stem in index:
             raise ValueError(f"材料 ID 重复：{path.stem}")
-        raw = path.read_bytes()
-        index[path.stem] = Source(path, sha256(raw).hexdigest(), raw.decode("utf-8-sig"))
+        try:
+            raw = path.read_bytes()
+            illustration = None
+            if suffix in IMAGE_EXTENSIONS:
+                pixels, (width, height) = normalize_image(raw)
+                illustration = Illustration(pixels, path.name)
+                text = f"用户提供图片：{path.name}（{width} × {height}）"
+            else:
+                text = _extract_text(raw, suffix)
+        except Exception as exc:
+            raise ValueError(f"无法读取 {path.name}：{exc}") from exc
+        index[path.stem] = Source(path, sha256(raw).hexdigest(), text, illustration)
     return index
 
 

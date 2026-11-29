@@ -1,5 +1,7 @@
 """Approximate previews of the course theme, using the saved deck snapshot."""
 
+from functools import lru_cache
+from io import BytesIO
 from itertools import combinations
 from pathlib import Path
 
@@ -25,7 +27,7 @@ def _wrap(line: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]:
     return lines
 
 
-def _draw_chart(draw, series: ChartSeries, bounds: tuple[int, ...], font) -> None:
+def _draw_chart(draw, series: ChartSeries, bounds: tuple[int, ...], font, color) -> None:
     left, top, width, height = bounds
     chart_left, chart_top = left + 44, top + 16
     chart_width, chart_height = width - 60, height - 46
@@ -49,7 +51,7 @@ def _draw_chart(draw, series: ChartSeries, bounds: tuple[int, ...], font) -> Non
         draw.rectangle(
             (round(middle - step * 0.28), min(end, baseline),
              round(middle + step * 0.28), max(end, baseline)),
-            fill="#2067ad",
+            fill=color or "#2067ad",
         )
         draw.text(
             (round(middle), chart_top + chart_height + 5), label,
@@ -65,21 +67,36 @@ def make_preview(
     return image, list(overflow)
 
 
+@lru_cache(maxsize=2)
+def _font_bytes(path: Path, modified_ns: int) -> bytes:
+    return path.read_bytes()
+
+
 def _preview(snapshot, slide_id, font_path, font_index):
     slide = next(slide for slide in snapshot.slides if slide.slide_id == slide_id)
     scale = 1280 / snapshot.width_emu
-    image = Image.new("RGB", (1280, round(snapshot.height_emu * scale)), BACKGROUND)
+    image = Image.new("RGB", (1280, round(snapshot.height_emu * scale)), slide.background or BACKGROUND)
     draw = ImageDraw.Draw(image)
     overflow = {}
+    font_data = _font_bytes(font_path, font_path.stat().st_mtime_ns)
+
+    def scaled_font(size):
+        return ImageFont.truetype(BytesIO(font_data), size, index=font_index)
+
     for shape in slide.shapes:
         left, top, width, height = (round(value * scale) for value in shape.bounds_emu)
         if shape.chart_series:
-            font = ImageFont.truetype(str(font_path), 16, index=font_index)
-            _draw_chart(draw, shape.chart_series, (left, top, width, height), font)
+            font = scaled_font(16)
+            _draw_chart(draw, shape.chart_series, (left, top, width, height), font, shape.color)
+        if shape.image_sha256 and width > 0 and height > 0:
+            with Image.open(BytesIO(snapshot._images[shape.image_sha256])) as asset:
+                raster = asset.convert("RGBA")
+                raster.thumbnail((min(width, 1280), min(height, image.height)), Image.Resampling.LANCZOS)
+                image.paste(raster, (left + (width - raster.width) // 2, top + (height - raster.height) // 2), raster)
         if shape.kind != "text" or not shape.text or shape.font_size_pt is None:
             continue
         size = max(1, round(shape.font_size_pt * EMU_PER_POINT * scale))
-        font = ImageFont.truetype(str(font_path), size, index=font_index)
+        font = scaled_font(size)
         spacing = round(size * 1.2)
         lines = [chunk for line in shape.text.split("\n") for chunk in _wrap(line, font, width)]
         last_box = draw.textbbox((0, 0), lines[-1], font=font, anchor="lt")
@@ -88,7 +105,7 @@ def _preview(snapshot, slide_id, font_path, font_index):
         if excess > 0:
             overflow[shape.shape_id] = excess
         for index, line in enumerate(lines):
-            draw.text((left, top + index * spacing), line, font=font, fill="#172840", anchor="lt")
+            draw.text((left, top + index * spacing), line, font=font, fill=shape.color or "#172840", anchor="lt")
     return image, overflow
 
 
@@ -187,7 +204,7 @@ def _text_findings(after, slide_ids, font_path, font_index, before=None):
 def _overlap_areas(snapshot: DeckSnapshot) -> dict[tuple[int, int, int], int]:
     areas = {}
     for slide in snapshot.slides:
-        items = [shape for shape in slide.shapes if shape.text or shape.chart_series]
+        items = [shape for shape in slide.shapes if shape.text or shape.chart_series or shape.image_sha256]
         for first, second in combinations(sorted(items, key=lambda shape: shape.shape_id), 2):
             x, y, width, height = first.bounds_emu
             a, b, other_width, other_height = second.bounds_emu
@@ -198,10 +215,10 @@ def _overlap_areas(snapshot: DeckSnapshot) -> dict[tuple[int, int, int], int]:
     return areas
 
 
-def check_generation(snapshot: DeckSnapshot, font_path: Path, font_index: int) -> None:
+def check_generation(snapshot: DeckSnapshot, font_path: Path | None, font_index: int) -> None:
     findings = _text_findings(
         snapshot, {slide.slide_id for slide in snapshot.slides}, font_path, font_index,
-    )
+    ) if font_path is not None else []
     for slide in snapshot.slides:
         for shape in slide.shapes:
             excess = max(_outside(shape.bounds_emu, snapshot))
