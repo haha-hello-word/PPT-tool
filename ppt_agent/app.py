@@ -1,0 +1,493 @@
+"""Tkinter workbench for planning, editing, and versioned PPTX export."""
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+import tkinter as tk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
+from uuid import uuid4
+
+from PIL import ImageTk
+
+from ppt_agent import workflow
+from ppt_agent.planner import ApiPlanner, ReplayPlanner
+from ppt_agent.pptx_io import _pending_output, inspect_deck
+from ppt_agent.qa import make_preview
+from ppt_agent.schemas import Brief, CheckReport, EditScope, ObjectRef
+from ppt_agent.sources import load_sources
+from ppt_agent.versions import VersionStore
+
+
+FIXTURES = Path(__file__).resolve().parents[1] / "evals" / "fixtures"
+GENERATED = "本工具文稿"
+EXTERNAL = "外部文稿"
+
+
+class Workbench:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        root.title("PPT Agent")
+        root.geometry("1350x800")
+        root.minsize(980, 680)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self._configure_style()
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.temp = TemporaryDirectory(prefix="ppt-agent-")
+        self.busy = False
+        self.paths: list[Path] = []
+        self.store: VersionStore | None = None
+        self.draft: Path | None = None
+        self.outline = None
+        self.run_id: str | None = None
+        self.before = self.after = None
+        self.images = []
+
+        self.mode = tk.StringVar(value="离线回放")
+        self.replay_file = tk.StringVar(value=str(FIXTURES / "agent_replay.json"))
+        default_font = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+        self.font_path = tk.StringVar(value=os.getenv("PPT_AGENT_FONT", str(default_font) if default_font.exists() else ""))
+        self.font_index = tk.StringVar(
+            value=os.getenv("PPT_AGENT_FONT_INDEX", "2" if self.font_path.get() == str(default_font) else "0")
+        )
+        self.status = tk.StringVar(value="可加载问卷样例，或选择材料和模型")
+        self.materials = tk.StringVar(value="尚未选择材料")
+        self.project_label = tk.StringVar(value="尚未打开项目")
+        self.geometry_allowed = tk.BooleanVar(value=False)
+        self._build()
+
+    def _configure_style(self):
+        families = set(tkfont.families(self.root))
+        for family in ("Noto Sans CJK SC", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC"):
+            if family in families:
+                for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkCaptionFont"):
+                    tkfont.nametofont(name, root=self.root).configure(family=family, size=10)
+                break
+        style = ttk.Style(self.root)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        style.configure("Primary.TButton", foreground="white", background="#225786", padding=(8, 5))
+        style.map("Primary.TButton", background=[("active", "#174674")])
+        style.configure("TButton", padding=(6, 4))
+
+    def _build(self):
+        toolbar = ttk.Frame(self.root, padding=10)
+        toolbar.pack(fill="x")
+        ttk.Label(toolbar, text="模型").pack(side="left")
+        ttk.Combobox(toolbar, textvariable=self.mode, values=("离线回放", "在线模型"),
+                     state="readonly", width=9).pack(side="left", padx=5)
+        ttk.Button(toolbar, text="选择回放", command=self.choose_replay).pack(side="left")
+        ttk.Button(toolbar, text="选择中文字体", command=self.choose_font).pack(side="left", padx=6)
+        ttk.Label(toolbar, text="字体索引").pack(side="left")
+        ttk.Entry(toolbar, textvariable=self.font_index, width=3).pack(side="left", padx=4)
+        ttk.Button(toolbar, text="选择材料", command=self.choose_materials).pack(side="left", padx=(12, 4))
+        ttk.Label(toolbar, textvariable=self.materials, width=38).pack(side="left")
+
+        panes = ttk.Panedwindow(self.root, orient="horizontal")
+        panes.pack(fill="both", expand=True, padx=10)
+        self.tabs = ttk.Notebook(panes)
+        panes.add(self.tabs, weight=0)
+        self.generation = ttk.Frame(self.tabs, padding=10)
+        self.project_tab = ttk.Frame(self.tabs, padding=10)
+        self.tabs.add(self.generation, text="生成")
+        self.tabs.add(self.project_tab, text="改稿与版本")
+        self._build_generation()
+        self._build_project()
+
+        view = ttk.Frame(panes, padding=8)
+        panes.add(view, weight=1)
+        navigation = ttk.Frame(view)
+        navigation.pack(fill="x")
+        ttk.Label(navigation, text="页面").pack(side="left")
+        self.pages = ttk.Combobox(navigation, state="readonly", width=7)
+        self.pages.pack(side="left", padx=5)
+        self.pages.bind("<<ComboboxSelected>>", lambda _: self.refresh_view())
+        ttk.Label(navigation, text="近似预览，最终效果以 PowerPoint 为准").pack(side="left", padx=8)
+        preview_area = ttk.Frame(view)
+        preview_area.pack(fill="x", pady=10)
+        self.preview_labels = []
+        for column, label in enumerate(("当前文稿或原版", "候选版本")):
+            holder = ttk.Labelframe(preview_area, text=label, padding=4, height=265, width=160)
+            holder.grid(row=0, column=column, sticky="nsew", padx=3)
+            preview_area.columnconfigure(column, weight=1, uniform="preview")
+            holder.pack_propagate(False)
+            item = ttk.Label(holder, anchor="center")
+            item.pack(fill="both", expand=True)
+            self.preview_labels.append(item)
+        preview_area.bind("<Configure>", lambda _: self.draw_previews())
+        ttk.Label(view, text="改动与检查结果").pack(anchor="w", pady=(10, 2))
+        self.report = tk.Text(view, height=12, width=48, wrap="word", state="disabled")
+        self.report.pack(fill="both", expand=True)
+        ttk.Label(self.root, textvariable=self.status, padding=10).pack(fill="x")
+
+    def _build_generation(self):
+        tab = self.generation
+        self.brief_vars = {}
+        for key, label, default in (
+            ("topic", "主题", ""), ("audience", "受众", "课程老师和同学"),
+            ("minutes", "时长（分钟）", "5"), ("slide_count", "页数", "6"),
+        ):
+            ttk.Label(tab, text=label).pack(anchor="w")
+            var = tk.StringVar(value=default)
+            self.brief_vars[key] = var
+            ttk.Entry(tab, textvariable=var, width=33).pack(fill="x", pady=(0, 6))
+        ttk.Button(tab, text="加载问卷演示材料", command=self.load_demo).pack(fill="x", pady=2)
+        ttk.Button(tab, text="生成大纲", command=self.plan).pack(fill="x", pady=2)
+        self.outline_view = tk.Text(tab, width=31, height=13, wrap="word", state="disabled")
+        self.outline_view.pack(fill="both", expand=True, pady=6)
+        ttk.Button(tab, text="确认大纲并生成候选 PPT", command=self.generate, style="Primary.TButton").pack(fill="x", pady=2)
+        ttk.Button(tab, text="确认候选并保存为项目", command=self.save_draft).pack(fill="x", pady=2)
+
+    def _build_project(self):
+        tab = self.project_tab
+        ttk.Label(tab, textvariable=self.project_label, width=33).pack(fill="x")
+        actions = ttk.Frame(tab)
+        actions.pack(fill="x", pady=5)
+        ttk.Button(actions, text="打开项目", command=self.open_project).pack(side="left")
+        ttk.Button(actions, text="导入外部 PPTX", command=self.import_pptx).pack(side="left", padx=4)
+        ttk.Label(tab, text="允许修改的当前页对象（可多选）").pack(anchor="w")
+        self.objects = tk.Listbox(tab, height=5, width=32, selectmode="extended", exportselection=False)
+        self.objects.pack(fill="x", pady=3)
+        ttk.Checkbutton(tab, text="允许所选对象移动或缩放", variable=self.geometry_allowed).pack(anchor="w")
+        ttk.Label(tab, text="改稿指令").pack(anchor="w")
+        self.edit_text = tk.Text(tab, width=30, height=3, wrap="word")
+        self.edit_text.pack(fill="x", pady=(2, 5))
+        ttk.Button(tab, text="生成改稿候选", command=self.edit, style="Primary.TButton").pack(fill="x")
+        self.pending = ttk.Combobox(tab, state="readonly", width=23)
+        self.pending.pack(fill="x", pady=(8, 2))
+        self.pending.bind("<<ComboboxSelected>>", lambda _: self.restore_candidate())
+        choices = ttk.Frame(tab)
+        choices.pack(fill="x")
+        ttk.Button(choices, text="确认候选", command=self.confirm).pack(side="left")
+        ttk.Button(choices, text="放弃候选", command=self.discard).pack(side="left", padx=4)
+        ttk.Separator(tab).pack(fill="x", pady=7)
+        ttk.Label(tab, text="历史版本").pack(anchor="w")
+        self.history = ttk.Combobox(tab, state="readonly", width=23)
+        self.history.pack(fill="x", pady=3)
+        version_actions = ttk.Frame(tab)
+        version_actions.pack(fill="x")
+        ttk.Button(version_actions, text="切换版本", command=self.checkout).pack(side="left")
+        ttk.Button(version_actions, text="撤销", command=lambda: self.checkout(undo=True)).pack(side="left", padx=4)
+        ttk.Button(tab, text="导出当前 PPTX", command=self.export).pack(fill="x", pady=6)
+
+    def _text(self, widget, text):
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
+
+    def _error(self, exc):
+        self.status.set("操作暂停，请查看原因")
+        messagebox.showerror("PPT Agent", str(exc), parent=self.root)
+
+    def _submit(self, label, work, done):
+        if self.busy:
+            return
+        self.busy = True
+        self.status.set(label)
+        future = self.executor.submit(work)
+
+        def poll():
+            if not future.done():
+                self.root.after(65, poll)
+                return
+            self.busy = False
+            try:
+                done(future.result())
+            except Exception as exc:
+                self._error(exc)
+
+        self.root.after(65, poll)
+
+    def choose_replay(self):
+        file = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
+        if file:
+            self.replay_file.set(file)
+
+    def choose_font(self):
+        file = filedialog.askopenfilename(filetypes=[("字体", "*.ttf *.otf *.ttc")])
+        if file:
+            self.font_path.set(file)
+            self.font_index.set("0")
+            self.refresh_view()
+
+    def choose_materials(self):
+        files = filedialog.askopenfilenames(filetypes=[("课程材料", "*.md *.txt *.csv")])
+        if files:
+            self._set_materials([Path(file) for file in files])
+
+    def _set_materials(self, paths):
+        self.paths = paths
+        self.materials.set("、".join(path.name for path in paths))
+
+    def load_demo(self):
+        if self.busy:
+            return
+        self.mode.set("离线回放")
+        self.replay_file.set(str(FIXTURES / "agent_replay.json"))
+        self.brief_vars["topic"].set("课程数据整理工具调研")
+        self.brief_vars["slide_count"].set("6")
+        self._set_materials([FIXTURES / "notes.md", FIXTURES / "survey_v1.csv"])
+
+    def _planner(self):
+        if self.mode.get() == "离线回放":
+            return ReplayPlanner.load(Path(self.replay_file.get()))
+        return ApiPlanner.from_environment()
+
+    def _font(self):
+        font = Path(self.font_path.get())
+        if not font.is_file():
+            raise ValueError("请选择 Noto Sans CJK SC 中文字体文件")
+        index = int(self.font_index.get())
+        if index < 0:
+            raise ValueError("字体索引须大于或等于零")
+        return {"font_path": font, "font_index": index}
+
+    def plan(self):
+        if self.busy:
+            return
+        try:
+            params = {name: var.get() for name, var in self.brief_vars.items()}
+            brief = Brief.model_validate(params)
+            if not self.paths:
+                raise ValueError("请先选择材料")
+            sources, planner = load_sources(self.paths), self._planner()
+        except Exception as exc:
+            self._error(exc)
+            return
+
+        def done(outline):
+            self.outline = (outline, sources, planner)
+            self.draft = None
+            lines = [f"{i}. {p.title}\n{p.message}" for i, p in enumerate(outline.slides, 1)]
+            if outline.missing:
+                lines.append("材料待补\n" + "\n".join(outline.missing))
+            self._text(self.outline_view, "\n\n".join(lines))
+            self.status.set("大纲待确认")
+
+        self._submit("正在规划大纲…", lambda: workflow.plan_outline(planner, brief, sources), done)
+
+    def generate(self):
+        if self.busy or self.outline is None:
+            return
+        try:
+            font = self._font()
+        except Exception as exc:
+            self._error(exc)
+            return
+        outline, sources, planner = self.outline
+        output = Path(self.temp.name) / f"{uuid4().hex}.pptx"
+
+        def done(snapshot):
+            self.draft = output
+            self._display(None, snapshot)
+            self._text(self.report, "已通过当前字体下的排版检查。请浏览各页，再确认保存。")
+            self.status.set("生成候选等待确认")
+
+        def work():
+            workflow.generate_from_outline(planner, outline, sources, output, **font)
+            return inspect_deck(output)
+
+        self._submit("正在生成并检查 PPT…", work, done)
+
+    def save_draft(self):
+        if self.busy or self.draft is None:
+            return
+        directory = filedialog.askdirectory(title="选择项目存放目录")
+        if directory:
+            draft = self.draft
+            self._submit("正在保存项目…",
+                         lambda: workflow.initialize(Path(directory), draft, generated=True), self._opened)
+
+    def open_project(self):
+        if self.busy:
+            return
+        path = filedialog.askdirectory(title="打开包含 project.sqlite3 的目录")
+        if path:
+            self._submit("正在读取项目…", lambda: VersionStore(Path(path)), self._opened)
+
+    def import_pptx(self):
+        if self.busy:
+            return
+        file = filedialog.askopenfilename(filetypes=[("PowerPoint", "*.pptx")])
+        if file and (path := filedialog.askdirectory(title="选择新项目存放目录")):
+            self._submit("正在复制并检查文稿…",
+                         lambda: workflow.initialize(Path(path), Path(file), generated=False), self._opened)
+
+    def _opened(self, store):
+        self.store = store
+        self.draft = None
+        self.tabs.select(self.project_tab)
+        self.refresh_project()
+
+    def refresh_project(self):
+        version, generated = self.store.active()
+        self.project_label.set(f"{self.store.root.name} · {GENERATED if generated else EXTERNAL}")
+        state = self.store.status()
+        self.candidates = {c["id"]: c for c in state["candidates"] if c["state"] == "pending"}
+        self.pending["values"] = list(self.candidates)
+        self.pending.set("")
+        self.history["values"] = [v["id"] for v in reversed(state["versions"])]
+        self.history.set(version.version_id)
+        self.run_id = None
+        self._display(inspect_deck(version.path), None)
+        self._text(self.report, "")
+        self.status.set("项目已打开，可选择页面和对象")
+
+    def _display(self, before, after, page=0):
+        self.before, self.after = before, after
+        size = len((before or after).slides)
+        self.pages["values"] = list(range(1, size + 1))
+        self.pages.current(min(max(0, page), size - 1))
+        self.refresh_view()
+
+    def refresh_view(self):
+        index = self.pages.current()
+        if index < 0:
+            return
+        self.objects.delete(0, "end")
+        if self.before is not None:
+            for shape in self.before.slides[index].shapes:
+                name = (shape.text or shape.name).split("\n")[0]
+                self.objects.insert("end", f"{shape.shape_id} · {name}")
+        self.draw_previews()
+
+    def draw_previews(self):
+        index = self.pages.current()
+        if index < 0:
+            return
+        self.images = []
+        for label, snapshot in zip(self.preview_labels, (self.before, self.after), strict=True):
+            if snapshot is None:
+                label.configure(image="", text="—")
+                continue
+            try:
+                page = snapshot.slides[index]
+                preview, _ = make_preview(snapshot, page.slide_id, **self._font())
+                width = label.winfo_width()
+                preview.thumbnail((max(1, width - 8) if width > 1 else 360, 236))
+                image = ImageTk.PhotoImage(preview)
+                self.images.append(image)
+                label.configure(image=image, text="")
+            except (OSError, ValueError) as exc:
+                label.configure(image="", text=f"预览不可用\n{exc}")
+
+    def edit(self):
+        if self.busy or self.store is None:
+            return
+        try:
+            if self.before is None:
+                raise ValueError("请先在项目中选择页面")
+            request = self.edit_text.get("1.0", "end").strip()
+            version, generated = self.store.active()
+            page_index = self.pages.current()
+            page = inspect_deck(version.path).slides[page_index]
+            if self.run_id:
+                raise ValueError("请先确认或放弃正在查看的候选")
+            scopes = []
+            for index in self.objects.curselection():
+                shape = page.shapes[index]
+                fields = set()
+                if shape.kind == "text":
+                    fields.add("text")
+                if generated and shape.chart_series:
+                    fields.add("chart_series")
+                if generated and self.geometry_allowed.get() and shape.kind in {"text", "chart"}:
+                    fields.update(("left", "top", "width", "height"))
+                if fields:
+                    scopes.append(EditScope(
+                        target=ObjectRef(slide_id=page.slide_id, shape_id=shape.shape_id), fields=fields,
+                    ))
+            planner, sources, store = self._planner(), load_sources(self.paths), self.store
+            font = self._font() if generated else {}
+        except Exception as exc:
+            self._error(exc)
+            return
+
+        def done(result):
+            run_id, _ = result
+            self.refresh_project()
+            self.pending.set(run_id)
+            self.restore_candidate()
+
+        self._submit("正在规划并检查改稿…",
+                     lambda: workflow.propose_edit(store, planner, request, scopes, sources, **font), done)
+
+    def restore_candidate(self):
+        run_id = self.pending.get()
+        if self.busy or self.store is None or run_id not in self.candidates:
+            return
+        try:
+            item = self.candidates[run_id]
+            versions = self.store.root / "versions"
+            before = inspect_deck(versions / f"{item['base_id']}.pptx")
+            candidate = self.store.root / "candidates" / f"{run_id}.pptx"
+            after = inspect_deck(candidate if candidate.exists() else versions / f"{run_id}.pptx")
+            report = CheckReport.model_validate(item["report"])
+            first = report.changes[0].target.slide_id
+            page = next(i for i, slide in enumerate(before.slides) if slide.slide_id == first)
+            self._display(before, after, page)
+            self.run_id = run_id
+            changes = [
+                f"{c.target.slide_id}/{c.target.shape_id} {c.field}\n"
+                f"{c.before}\n→ {c.after}" for c in report.changes
+            ]
+            changes.append("受影响文件部件\n" + "\n".join(report.changed_parts))
+            if report.unverified:
+                changes.append("待人工检查\n" + "\n".join(report.unverified))
+            self._text(self.report, "\n\n".join(changes))
+            self.status.set("改稿候选等待确认")
+        except Exception as exc:
+            self._error(exc)
+
+    def confirm(self):
+        if not self.busy and self.store is not None and self.run_id:
+            store, run_id = self.store, self.run_id
+            self._submit("正在提交版本…", lambda: store.confirm(run_id), lambda _: self.refresh_project())
+
+    def discard(self):
+        if not self.busy and self.store is not None and self.run_id:
+            store, run_id = self.store, self.run_id
+            self._submit("正在放弃候选…", lambda: store.discard(run_id), lambda _: self.refresh_project())
+
+    def checkout(self, undo=False):
+        if not self.busy and self.store is not None:
+            store, version = self.store, None if undo else self.history.get()
+            self._submit("正在切换版本…", lambda: store.checkout(version), lambda _: self.refresh_project())
+
+    def export(self):
+        if self.busy or self.store is None:
+            return
+        name = filedialog.asksaveasfilename(defaultextension=".pptx", filetypes=[("PowerPoint", "*.pptx")])
+        if not name:
+            return
+        output = Path(name)
+        version, _ = self.store.active()
+        if output.resolve().is_relative_to(self.store.root) or output.suffix.lower() != ".pptx":
+            self._error(ValueError("请选择项目目录外的 .pptx 文件"))
+            return
+
+        def work():
+            with _pending_output(output) as candidate:
+                shutil.copyfile(version.path, candidate)
+
+        self._submit("正在导出…", work, lambda _: self.status.set(f"已导出 {output.name}"))
+
+    def close(self):
+        if self.busy:
+            self.status.set("当前操作完成后即可关闭")
+            return
+        self.executor.shutdown(wait=False)
+        self.temp.cleanup()
+        self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    Workbench(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

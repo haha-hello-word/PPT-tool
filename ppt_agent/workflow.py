@@ -1,0 +1,159 @@
+"""Connect an approved patch to the project candidate lifecycle."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ppt_agent.planner import Planner, PlanningError
+
+from ppt_agent.editing import apply_patch
+from ppt_agent.pptx_io import _pending_output, build_deck, inspect_deck
+from ppt_agent.qa import LayoutError, check_generation
+from ppt_agent.schemas import Brief, CheckReport, DeckRepair, DeckSpec, EditScope, Outline, Patch, PatchProposal
+from ppt_agent.sources import SourceIndex, planning_context, read_series
+from ppt_agent.versions import VersionStore
+
+
+def initialize(project: Path, source: Path, *, generated: bool) -> VersionStore:
+    if source.suffix.lower() != ".pptx":
+        raise ValueError("项目输入必须是 .pptx 文件")
+    inspect_deck(source)
+    return VersionStore.initialize(project, source, generated=generated)
+
+
+def start_edit(
+    store: VersionStore, patch: Patch, sources: SourceIndex, *,
+    font_path: Path | None = None, font_index: int = 0,
+) -> tuple[str, CheckReport]:
+    version, generated = store.active()
+    if (patch.base_version_id, patch.base_sha256) != (version.version_id, version.sha256):
+        raise ValueError("基准版本已经变化，请重新生成补丁")
+    with TemporaryDirectory(dir=store.root) as directory:
+        candidate = Path(directory) / "candidate.pptx"
+        report = apply_patch(
+            version.path, patch, sources, candidate, generated=generated,
+            font_path=font_path, font_index=font_index,
+        )
+        return store.stage(patch, candidate, report), report
+
+
+def plan_outline(planner: Planner, brief: Brief, sources: SourceIndex) -> Outline:
+    outline = planner.ask(
+        "outline",
+        "按需求页数给出每页标题和一句主旨。材料不支持的事实或数字用 missing 列出，勿编造。",
+        {"brief": brief.model_dump(), "sources": planning_context(sources)},
+        Outline,
+    )
+    if len(outline.slides) != brief.slide_count:
+        raise PlanningError(f"大纲页数与要求的 {brief.slide_count} 页不一致")
+    return outline
+
+
+def generate_from_outline(
+    planner: Planner, outline: Outline, sources: SourceIndex, output: Path, *,
+    font_path: Path, font_index: int = 0,
+) -> DeckSpec:
+    if output.suffix.lower() != ".pptx":
+        raise ValueError("输出文件必须使用 .pptx 扩展名")
+    materials = planning_context(sources)
+    spec = planner.ask(
+        "deck",
+        "按已确认大纲生成演示文稿，保持页数、顺序和标题。每页正文简明，保留缺失信息提示。"
+        "布局为 cover、bullets、two_columns 或 column_chart。图表只能绑定 CSV 列。"
+        "材料支持的关键结论尽量附 evidence，须使用给出的材料 ID、摘要及真实行号。",
+        {"outline": outline.model_dump(), "sources": materials},
+        DeckSpec,
+    )
+    if [slide.title for slide in spec.slides] != [page.title for page in outline.slides]:
+        raise PlanningError("生成结果改变了已确认大纲的页数、顺序或标题")
+    with _pending_output(output) as candidate:
+        for attempt in range(3):
+            build_deck(spec, sources, candidate)
+            snapshot = inspect_deck(candidate)
+            try:
+                if len(snapshot.slides) != len(outline.slides):
+                    raise ValueError("导出的文稿页数与大纲不符")
+                for slide, source in zip(snapshot.slides, spec.slides, strict=True):
+                    title = next((shape.text for shape in slide.shapes if shape.name == "title"), None)
+                    charts = [shape.chart_series for shape in slide.shapes if shape.kind == "chart"]
+                    expected = [read_series(sources, source.chart)] if source.chart else []
+                    if title != source.title or charts != expected:
+                        raise ValueError("读回的标题或原生图表内容与生成计划不一致")
+                check_generation(snapshot, font_path, font_index)
+                return spec
+            except LayoutError as exc:
+                if attempt == 2:
+                    raise
+                pages = {slide.slide_id: i for i, slide in enumerate(snapshot.slides, 1)}
+                affected = {pages[finding.slide_id] for finding in exc.findings}
+                repair = planner.ask(
+                    "repair_deck",
+                    "只修订列出的页面。保留布局和图表绑定，可压缩文字但保留关键结论及来源。"
+                    "返回修订后的完整页面定义。",
+                    {
+                        "pages": [{"page": i, "slide": spec.slides[i - 1].model_dump()}
+                                  for i in sorted(affected)],
+                        "findings": [dict(f.model_dump(), page=pages[f.slide_id]) for f in exc.findings],
+                    },
+                    DeckRepair,
+                )
+                used = set()
+                for revision in repair.revisions:
+                    if revision.page not in affected or revision.page in used:
+                        raise PlanningError("修订只能指向出现排版问题的页面，每页最多一次")
+                    previous = spec.slides[revision.page - 1]
+                    if (revision.slide.layout, revision.slide.chart, revision.slide.evidence) != (
+                        previous.layout, previous.chart, previous.evidence,
+                    ):
+                        raise PlanningError("排版修订改变了批准的布局、图表绑定或证据")
+                    used.add(revision.page)
+                    spec.slides[revision.page - 1] = revision.slide
+    raise RuntimeError("生成流程未返回结果")
+
+
+def propose_edit(
+    store: VersionStore, planner: Planner, request: str, allowed: list[EditScope],
+    sources: SourceIndex, *, font_path: Path | None = None, font_index: int = 0,
+) -> tuple[str, CheckReport]:
+    version, generated = store.active()
+    if not request.strip() or not allowed:
+        raise PlanningError("请填写改稿指令，并选择允许修改的对象")
+    snapshot = inspect_deck(version.path)
+    objects = {(page.slide_id, shape.shape_id): shape
+               for page in snapshot.slides for shape in page.shapes}
+    context = {"request": request, "generated_deck": generated, "objects": [], "sources": planning_context(sources)}
+    for scope in allowed:
+        if scope.target.key not in objects:
+            raise PlanningError(f"找不到所选对象：{scope.target.key}")
+        context["objects"].append({
+            **scope.model_dump(mode="json"),
+            "current": objects[scope.target.key].model_dump(mode="json"),
+        })
+    instructions = (
+        "将改稿请求转为补丁提案。仅使用提供的对象和授权字段。"
+        "replace_text 的 old_text 须唯一匹配一个文字片段，位置和尺寸单位为 EMU。"
+        "图表更新只引用 CSV 的材料 ID 和列，保留原单位。"
+        "收到排版问题时返回包含所有操作的修正版，保留与问题无关的操作。"
+    )
+    previous = None
+    affected = set()
+    for attempt in range(3):
+        proposal = planner.ask("edit" if not attempt else "repair_edit", instructions, context, PatchProposal)
+        if previous is not None and (
+            [op for op in previous.operations if op.target.key not in affected]
+            != [op for op in proposal.operations if op.target.key not in affected]
+        ):
+            raise PlanningError("排版修订改变了与已发现问题无关的操作")
+        patch = Patch(
+            base_version_id=version.version_id, base_sha256=version.sha256,
+            allowed=allowed, operations=proposal.operations,
+        )
+        try:
+            return start_edit(store, patch, sources, font_path=font_path, font_index=font_index)
+        except LayoutError as exc:
+            if attempt == 2:
+                raise
+            affected = {(finding.slide_id, finding.shape_id) for finding in exc.findings}
+            previous = proposal
+            context["findings"] = [finding.model_dump() for finding in exc.findings]
+            context["previous_proposal"] = proposal.model_dump(mode="json")
+    raise RuntimeError("改稿流程未返回结果")

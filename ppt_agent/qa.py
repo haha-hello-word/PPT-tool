@@ -1,0 +1,218 @@
+"""Approximate previews of the course theme, using the saved deck snapshot."""
+
+from itertools import combinations
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+from ppt_agent.layouts import BACKGROUND
+from ppt_agent.schemas import GEOMETRY_FIELDS, Change, ChartSeries, CheckReport, DeckSnapshot, Finding
+
+EMU_PER_POINT = 12_700
+
+
+def _wrap(line: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]:
+    if not line:
+        return [""]
+    lines = []
+    current = ""
+    for character in line:
+        if current and font.getlength(current + character) > width:
+            lines.append(current)
+            current = ""
+        current += character
+    lines.append(current)
+    return lines
+
+
+def _draw_chart(draw, series: ChartSeries, bounds: tuple[int, ...], font) -> None:
+    left, top, width, height = bounds
+    chart_left, chart_top = left + 44, top + 16
+    chart_width, chart_height = width - 60, height - 46
+    if chart_width <= 0 or chart_height <= 0:
+        return
+    low = min(0, *series.values)
+    high = max(0, *series.values)
+    step = chart_width / len(series.values)
+
+    def ordinate(value: float) -> int:
+        scale = max(abs(low), abs(high), 1.0)
+        span = high / scale - low / scale or 1.0
+        return round(chart_top + (high / scale - value / scale) / span * chart_height)
+
+    baseline = ordinate(0)
+    draw.line((chart_left, baseline, chart_left + chart_width, baseline), fill="#64748b")
+    draw.text((left, top), series.unit, fill="#172840", font=font)
+    for index, (label, value) in enumerate(zip(series.categories, series.values, strict=True)):
+        middle = chart_left + (index + 0.5) * step
+        end = ordinate(value)
+        draw.rectangle(
+            (round(middle - step * 0.28), min(end, baseline),
+             round(middle + step * 0.28), max(end, baseline)),
+            fill="#2067ad",
+        )
+        draw.text(
+            (round(middle), chart_top + chart_height + 5), label,
+            font=font, fill="#172840", anchor="mt"
+        )
+
+
+def make_preview(
+    snapshot: DeckSnapshot, slide_id: int, font_path: Path, *, font_index: int = 0,
+) -> tuple[Image.Image, list[int]]:
+    """Return an approximate image and the IDs of text boxes with measured overflow."""
+    image, overflow = _preview(snapshot, slide_id, font_path, font_index)
+    return image, list(overflow)
+
+
+def _preview(snapshot, slide_id, font_path, font_index):
+    slide = next(slide for slide in snapshot.slides if slide.slide_id == slide_id)
+    scale = 1280 / snapshot.width_emu
+    image = Image.new("RGB", (1280, round(snapshot.height_emu * scale)), BACKGROUND)
+    draw = ImageDraw.Draw(image)
+    overflow = {}
+    for shape in slide.shapes:
+        left, top, width, height = (round(value * scale) for value in shape.bounds_emu)
+        if shape.chart_series:
+            font = ImageFont.truetype(str(font_path), 16, index=font_index)
+            _draw_chart(draw, shape.chart_series, (left, top, width, height), font)
+        if shape.kind != "text" or not shape.text or shape.font_size_pt is None:
+            continue
+        size = max(1, round(shape.font_size_pt * EMU_PER_POINT * scale))
+        font = ImageFont.truetype(str(font_path), size, index=font_index)
+        spacing = round(size * 1.2)
+        lines = [chunk for line in shape.text.split("\n") for chunk in _wrap(line, font, width)]
+        last_box = draw.textbbox((0, 0), lines[-1], font=font, anchor="lt")
+        required_height = (len(lines) - 1) * spacing + last_box[3]
+        excess = max(required_height - height, *(font.getlength(line) - width for line in lines))
+        if excess > 0:
+            overflow[shape.shape_id] = excess
+        for index, line in enumerate(lines):
+            draw.text((left, top + index * spacing), line, font=font, fill="#172840", anchor="lt")
+    return image, overflow
+
+
+def _outside(bounds, deck: DeckSnapshot) -> tuple[int, int, int, int]:
+    left, top, width, height = bounds
+    return tuple(max(value, 0) for value in (
+        -left, -top, left + width - deck.width_emu, top + height - deck.height_emu,
+    ))
+
+
+def check_edit(
+    before: DeckSnapshot, after: DeckSnapshot, changes: list[Change], changed_parts: list[str],
+    *, font_path: Path | None, font_index: int = 0, generated: bool = False,
+) -> CheckReport:
+    if (before.width_emu, before.height_emu) != (after.width_emu, after.height_emu):
+        raise ValueError("候选更改了画布大小")
+    expected = before.model_dump()
+    objects = {
+        (slide["slide_id"], shape["shape_id"]): shape
+        for slide in expected["slides"] for shape in slide["shapes"]
+    }
+    for change in changes:
+        shape = objects[change.target.key]
+        if change.field in GEOMETRY_FIELDS:
+            bounds = list(shape["bounds_emu"])
+            field_index = GEOMETRY_FIELDS.index(change.field)
+            bounds[field_index] = change.after
+            shape["bounds_emu"] = tuple(bounds)
+        else:
+            shape[change.field] = change.after.model_dump() if isinstance(change.after, ChartSeries) else change.after
+    if expected != after.model_dump() or not changed_parts:
+        raise ValueError("候选的结构差异与补丁不一致")
+
+    original_bounds = {
+        (slide.slide_id, shape.shape_id): shape.bounds_emu
+        for slide in before.slides for shape in slide.shapes
+    }
+    findings = []
+    for slide in after.slides:
+        for shape in slide.shapes:
+            old = _outside(original_bounds[slide.slide_id, shape.shape_id], before)
+            new = _outside(shape.bounds_emu, after)
+            excess = max(current - previous for previous, current in zip(old, new, strict=True))
+            if excess > 0:
+                findings.append(Finding(
+                    code="out_of_bounds", slide_id=slide.slide_id, shape_id=shape.shape_id,
+                    excess=excess, unit="EMU",
+                ))
+
+    unverified = ["真实 PowerPoint 渲染效果"]
+    affected = {c.target.slide_id for c in changes if c.field != "chart_series"}
+    if generated:
+        moved = {c.target.key for c in changes if c.field in GEOMETRY_FIELDS}
+        old_pairs = _overlap_areas(before)
+        for (slide_id, first, second), area in _overlap_areas(after).items():
+            excess = area - old_pairs.get((slide_id, first, second), 0)
+            if excess > 0:
+                for shape_id in (first, second):
+                    if (slide_id, shape_id) in moved:
+                        findings.append(Finding(
+                            code="overlap", slide_id=slide_id, shape_id=shape_id,
+                            excess=excess, unit="EMU²",
+                        ))
+    if font_path is not None:
+        findings.extend(_text_findings(after, affected, font_path, font_index, before))
+    elif affected:
+        unverified.append("文本排版测量")
+    if findings:
+        raise LayoutError(findings)
+    return CheckReport(changes=changes, changed_parts=changed_parts, unverified=unverified)
+
+
+class LayoutError(ValueError):
+    def __init__(self, findings: list[Finding]):
+        self.findings = findings
+        names = {"overflow": "文字溢出", "out_of_bounds": "对象越界", "overlap": "内容区重叠"}
+        details = "；".join(
+            f"{f.slide_id}/{f.shape_id} {names[f.code]}（{f.excess:g} {f.unit}）" for f in findings
+        )
+        super().__init__(f"候选新增或加重排版问题：{details}")
+
+
+def _text_findings(after, slide_ids, font_path, font_index, before=None):
+    findings = []
+    for slide_id in sorted(slide_ids):
+        old = _preview(before, slide_id, font_path, font_index)[1] if before is not None else {}
+        new = _preview(after, slide_id, font_path, font_index)[1]
+        for shape_id, amount in new.items():
+            if amount > old.get(shape_id, 0):
+                findings.append(Finding(
+                    code="overflow", slide_id=slide_id, shape_id=shape_id, excess=amount, unit="px",
+                ))
+    return findings
+
+
+def _overlap_areas(snapshot: DeckSnapshot) -> dict[tuple[int, int, int], int]:
+    areas = {}
+    for slide in snapshot.slides:
+        items = [shape for shape in slide.shapes if shape.text or shape.chart_series]
+        for first, second in combinations(sorted(items, key=lambda shape: shape.shape_id), 2):
+            x, y, width, height = first.bounds_emu
+            a, b, other_width, other_height = second.bounds_emu
+            common_width = min(x + width, a + other_width) - max(x, a)
+            common_height = min(y + height, b + other_height) - max(y, b)
+            if common_width > 0 and common_height > 0:
+                areas[slide.slide_id, first.shape_id, second.shape_id] = common_width * common_height
+    return areas
+
+
+def check_generation(snapshot: DeckSnapshot, font_path: Path, font_index: int) -> None:
+    findings = _text_findings(
+        snapshot, {slide.slide_id for slide in snapshot.slides}, font_path, font_index,
+    )
+    for slide in snapshot.slides:
+        for shape in slide.shapes:
+            excess = max(_outside(shape.bounds_emu, snapshot))
+            if excess > 0:
+                findings.append(Finding(
+                    code="out_of_bounds", slide_id=slide.slide_id, shape_id=shape.shape_id,
+                    excess=excess, unit="EMU",
+                ))
+    for (slide_id, shape_id, _), area in _overlap_areas(snapshot).items():
+        findings.append(Finding(
+            code="overlap", slide_id=slide_id, shape_id=shape_id, excess=area, unit="EMU²",
+        ))
+    if findings:
+        raise LayoutError(findings)

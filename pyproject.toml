@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "course-ppt-agent"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["pydantic>=2,<3", "python-pptx>=1,<2", "Pillow>=10", "lxml>=4"]
+
+[project.gui-scripts]
+ppt-agent = "ppt_agent.app:main"
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+include = ["ppt_agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

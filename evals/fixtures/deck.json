@@ -1,0 +1,68 @@
+{
+  "slides": [
+    {
+      "layout": "cover",
+      "title": "课程数据整理工具调研",
+      "body": [
+        "Python 课程小组汇报",
+        "问卷结果与下一步"
+      ]
+    },
+    {
+      "layout": "bullets",
+      "title": "调研关注日常使用习惯",
+      "body": [
+        "我们询问了同学最常用的课程数据整理工具。",
+        "每人选择一种最常用的工具。"
+      ],
+      "evidence": [
+        {
+          "material_id": "notes",
+          "sha256": "7f55559e54b8cafb2746165d14efea9c18484b8c4bb2a8e026597093bc5b239b",
+          "first_line": 2,
+          "last_line": 3
+        }
+      ]
+    },
+    {
+      "layout": "two_columns",
+      "title": "问卷设计与统计口径",
+      "body": [
+        "记录同学选择的工具",
+        "按工具归类"
+      ],
+      "right_body": [
+        "每人计入一类",
+        "纵轴单位为人数"
+      ]
+    },
+    {
+      "layout": "column_chart",
+      "title": "Python 是选择人数最多的工具",
+      "body": [
+        "数据来源：课程问卷样例"
+      ],
+      "chart": {
+        "material_id": "survey_v1",
+        "category_column": "工具",
+        "value_column": "人数",
+        "unit": "人数"
+      }
+    },
+    {
+      "layout": "bullets",
+      "title": "下一轮继续沿用统计口径",
+      "body": [
+        "保持问题一致",
+        "用同一张图表比较不同批次"
+      ]
+    },
+    {
+      "layout": "bullets",
+      "title": "讨论",
+      "body": [
+        "你平时用什么工具整理课程数据？"
+      ]
+    }
+  ]
+}
