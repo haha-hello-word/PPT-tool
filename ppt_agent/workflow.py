@@ -10,6 +10,8 @@ from PIL import Image
 
 from ppt_agent.fonts import family_name
 from ppt_agent.layouts import FONT_NAME
+from ppt_agent.local_edits import build_local_operation, explicit_edit
+from ppt_agent.local_planner import LocalPlanner
 from ppt_agent.media import Illustration
 from ppt_agent.planner import ApiPlanner, Planner, PlanningError, ReplayPlanner
 from ppt_agent.themes import ThemeName
@@ -18,7 +20,8 @@ from ppt_agent.editing import apply_patch
 from ppt_agent.pptx_io import _pending_output, build_deck, inspect_deck
 from ppt_agent.qa import LayoutError, check_generation, fitting_font_sizes
 from ppt_agent.schemas import (
-    Brief, CheckReport, DeckRepair, DeckSpec, EditScope, ObjectRef, Outline, Patch, PatchProposal, SetFont, VisualQuery,
+    Brief, CheckReport, DeckRepair, DeckSpec, EditScope, ObjectRef, Outline, Patch, PatchProposal, ReplaceText, SetFont,
+    UpdateChart, VisualQuery,
 )
 from ppt_agent.sources import SourceIndex, planning_context, read_series
 from ppt_agent.versions import ExistingProjectError, VersionStore, digest
@@ -113,7 +116,7 @@ def generate_from_outline(
                     standard_pages.update(affected)
                     continue
                 replay = isinstance(planner, ReplayPlanner)
-                if repairs < 2 and (not replay or planner.has_response("repair_deck")):
+                if repairs < 2 and not isinstance(planner, LocalPlanner) and (not replay or planner.has_response("repair_deck")):
                     repairs += 1
                     repair = planner.ask(
                         "repair_deck",
@@ -161,11 +164,22 @@ def propose_edit(
     sources: SourceIndex, *, font_path: Path | None = None, font_index: int = 0,
 ) -> tuple[str, CheckReport]:
     version, generated = store.active()
-    if not request.strip() or not allowed:
-        raise PlanningError("请填写改稿指令，并选择允许修改的对象")
+    if not request.strip():
+        raise PlanningError("请填写改稿指令，例如「将图片放大 20%」。")
+    if not allowed:
+        raise PlanningError("请先选择允许修改的对象，并按需要勾选移动或缩放权限。")
     snapshot = inspect_deck(version.path)
     objects = {(page.slide_id, shape.shape_id): shape
                for page in snapshot.slides for shape in page.shapes}
+    if command := explicit_edit(request):
+        operation = build_local_operation(command, allowed, objects, snapshot)
+        patch = Patch(base_version_id=version.version_id, base_sha256=version.sha256,
+                      allowed=allowed, operations=[operation])
+        return start_edit(store, patch, sources, font_path=font_path, font_index=font_index)
+    builtin = isinstance(planner, ReplayPlanner) and planner.builtin_demo
+    if builtin and ("标题" not in request or "图表" not in request or "survey_v2" not in sources):
+        raise PlanningError("问卷回放仅重放标题和图表修改。请选择第 4 页的标题和图表，并载入 survey_v2.csv；"
+                            "自由改稿可切换到在线模型。")
     context = {"request": request, "generated_deck": generated, "objects": [], "sources": planning_context(sources)}
     for scope in allowed:
         if scope.target.key not in objects:
@@ -183,7 +197,10 @@ def propose_edit(
     previous = None
     affected = set()
     for attempt in range(3):
-        proposal = planner.ask("edit" if not attempt else "repair_edit", instructions, context, PatchProposal)
+        step = "repair_edit" if attempt or (builtin and font_path is None) else "edit"
+        proposal = planner.ask(step, instructions, context, PatchProposal)
+        if builtin:
+            proposal = _bind_demo_edit(proposal, allowed, objects)
         if previous is not None and (
             [op for op in previous.operations if op.target.key not in affected]
             != [op for op in proposal.operations if op.target.key not in affected]
@@ -196,13 +213,31 @@ def propose_edit(
         try:
             return start_edit(store, patch, sources, font_path=font_path, font_index=font_index)
         except LayoutError as exc:
-            if attempt == 2:
+            if attempt == 2 or (isinstance(planner, ReplayPlanner) and not planner.has_response("repair_edit")):
                 raise
             affected = {(finding.slide_id, finding.shape_id) for finding in exc.findings}
             previous = proposal
             context["findings"] = [finding.model_dump() for finding in exc.findings]
             context["previous_proposal"] = proposal.model_dump(mode="json")
     raise RuntimeError("改稿流程未返回结果")
+
+
+def _bind_demo_edit(proposal, allowed, objects):
+    """Bind the known example to selected native targets, even after applying a template."""
+    bound = []
+    for operation in proposal.operations:
+        if isinstance(operation, ReplaceText):
+            candidates = [scope.target for scope in allowed if "text" in scope.fields
+                          and operation.old_text in (objects[scope.target.key].text or "")]
+        elif isinstance(operation, UpdateChart):
+            candidates = [scope.target for scope in allowed if "chart_series" in scope.fields
+                          and objects[scope.target.key].chart_series == operation.expected_series]
+        else:
+            candidates = []
+        if len(candidates) != 1:
+            raise PlanningError("请在问卷示例第 4 页选中原来的标题和柱状图后重试。")
+        bound.append(operation.model_copy(update={"target": candidates[0]}))
+    return PatchProposal(operations=bound)
 
 
 def suggest_visual_query(planner: Planner, outline: Outline, page: int, topic: str) -> str:

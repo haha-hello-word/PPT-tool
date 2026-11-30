@@ -326,3 +326,119 @@ def test_one_click_example_generates_offline_candidate_with_export_guidance(monk
         assert app.after.slides[3].shapes[-1].chart_series.values == [12, 9, 6]
     finally:
         app.close()
+
+
+def test_workbench_uses_docx_and_replay_in_separate_modes(monkeypatch, tmp_path):
+    import json
+    from docx import Document
+    from ppt_agent.app import LOCAL, OFFLINE
+    from ppt_agent.mcp_tools import ToolError
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    document = tmp_path / "校园调研.docx"
+    doc = Document()
+    doc.add_paragraph("实验组完成 27 项调查。")
+    doc.save(document)
+    monkeypatch.setattr("ppt_agent.app.discover_font", lambda: None)
+    monkeypatch.setattr("ppt_agent.app.filedialog.askopenfilenames", lambda **kwargs: (str(document),))
+
+    def no_tools(_):
+        raise ToolError("测试本地模式")
+
+    monkeypatch.setattr("ppt_agent.app.call_tools", no_tools)
+    app = Workbench(root)
+    errors = []
+    monkeypatch.setattr(app, "_error", errors.append)
+    try:
+        app.load_demo()
+        app.choose_materials()
+        _wait(app)
+        assert app.mode.get() == LOCAL and app.brief_vars["topic"].get() == "校园调研"
+        app.plan()
+        _wait(app)
+        app.generate()
+        _wait(app)
+        assert not errors and len(app.after.slides) == 6
+        assert "27 项调查" in app.after.slides[1].shapes[1].text
+        old_replay = app.replay_file.get()
+        monkeypatch.setattr("ppt_agent.app.filedialog.askopenfilename", lambda **kwargs: str(document))
+        app.choose_replay()
+        assert "选择材料" in str(errors.pop()) and app.replay_file.get() == old_replay and app.mode.get() == LOCAL
+
+        custom = tmp_path / "我的回放.json"
+        deck = {"slides": [{"layout": "cover" if i == 0 else "bullets", "title": f"回放 {i}", "body": ["已录制"]}
+                           for i in range(4)]}
+        outline = {"slides": [{"title": slide["title"], "message": "已录制"} for slide in deck["slides"]]}
+        custom.write_text(json.dumps({"outline": [outline], "deck": [deck]}, ensure_ascii=False), encoding="utf-8-sig")
+        monkeypatch.setattr("ppt_agent.app.filedialog.askopenfilename", lambda **kwargs: str(custom))
+        app.choose_replay()
+        assert app.mode.get() == OFFLINE and app.brief_vars["slide_count"].get() == "4"
+        app.choose_materials()
+        _wait(app)
+        assert app.mode.get() == OFFLINE and app.replay_file.get() == str(custom)
+        app.plan()
+        _wait(app)
+        app.generate()
+        _wait(app)
+        assert not errors and len(app.after.slides) == 4
+        assert app.after.slides[0].shapes[0].text == "回放 0"
+    finally:
+        app.close()
+
+
+def test_workbench_picture_edit_reports_selection_and_permission_then_stages(monkeypatch, tmp_path):
+    from io import BytesIO
+    from PIL import Image
+    from pptx import Presentation
+    from pptx.util import Inches
+    from ppt_agent import workflow
+    from ppt_agent.template_design import ART_PREFIX
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    original = tmp_path / "原件.pptx"
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.shapes.add_textbox(Inches(1), Inches(1), Inches(4), Inches(1)).text = "封面"
+    stream = BytesIO()
+    Image.new("RGB", (20, 30), (12, 32, 90)).save(stream, "PNG")
+    stream.seek(0)
+    photo = slide.shapes.add_picture(stream, Inches(7), 0, width=Inches(3), height=deck.slide_height)
+    photo.name = ART_PREFIX + "图片 6"
+    deck.save(original)
+    store = workflow.initialize(tmp_path / "project", original, generated=True)
+    monkeypatch.setattr("ppt_agent.app.discover_font", lambda: None)
+    monkeypatch.setattr("ppt_agent.app.filedialog.askdirectory", lambda **kwargs: str(store.root))
+    app = Workbench(root)
+    errors = []
+    monkeypatch.setattr(app, "_error", errors.append)
+    try:
+        app.open_project()
+        _wait(app)
+        app.edit_text.insert("1.0", "将图片放大")
+        app.objects.selection_set(0)
+        app.edit_button.invoke()
+        assert "标有「图片」" in str(errors.pop())
+        app.objects.selection_clear(0)
+        app.objects.selection_set(1)
+        app.edit_button.invoke()
+        assert "勾选" in str(errors.pop())
+        app.geometry_allowed.set(True)
+        app.edit_button.invoke()
+        _wait(app)
+        assert not errors and app.run_id
+        assert app.after.slides[0].shapes[1].bounds_emu[2] == round(photo.width * 1.2)
+        assert store.active()[0].path.read_bytes() == original.read_bytes()
+        app.confirm()
+        _wait(app)
+        assert inspect_deck(store.active()[0].path).slides[0].shapes[1].bounds_emu[2] > photo.width
+        app.checkout(undo=True)
+        _wait(app)
+        assert store.active()[0].path.read_bytes() == original.read_bytes()
+    finally:
+        app.close()

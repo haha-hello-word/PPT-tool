@@ -23,8 +23,8 @@ from ppt_agent.sources import SourceIndex, read_series
 
 
 def _replace(slide, shape, operation: ReplaceText, generated: bool):
-    if shape.shape_type != MSO_SHAPE_TYPE.TEXT_BOX:
-        raise ValueError("只支持顶层普通文本框")
+    if not shape.has_text_frame or (not generated and shape.shape_type != MSO_SHAPE_TYPE.TEXT_BOX):
+        raise ValueError("请选择含文字的顶层文本框；外部文稿仅支持普通文本框的文字替换。")
     frame = shape.text_frame
     old_text = frame.text
     matches = [
@@ -48,15 +48,17 @@ def _replace(slide, shape, operation: ReplaceText, generated: bool):
 def _verify_external_slide(original: bytes, candidate: bytes, approved) -> None:
     before = parse_xml(original)
     after = parse_xml(candidate)
-    for path, replacement, font_change in approved:
+    for path, field, replacement in approved:
         original_node = before.find(path)
         candidate_node = after.find(path)
         if original_node is None or candidate_node is None:
             raise ValueError("外部文稿的目标节点与预期不一致")
-        if font_change:
+        if field == "font":
             set_run_family(original_node, replacement)
-        else:
+        elif field == "text":
             original_node.text = replacement
+        else:
+            original_node.set(field, str(replacement))
     if etree.tostring(before, method="c14n", with_comments=True) != etree.tostring(
         after, method="c14n", with_comments=True
     ):
@@ -159,7 +161,9 @@ def _authorized(patch: Patch) -> None:
         for field in fields:
             key = (operation.target.key, field)
             if key not in allowed:
-                raise ValueError(f"字段超出授权范围：{key}")
+                names = {"text": "文字", "chart_series": "图表数据", "font_families": "字体"}
+                name = names.get(field, "位置或尺寸")
+                raise ValueError(f"改稿超出授权范围。请选择要改的对象并允许「{name}」修改后重试。")
             if key in used:
                 raise ValueError(f"补丁重复写同一字段：{key}")
             used.add(key)
@@ -181,34 +185,45 @@ def apply_patch(
     before = inspect_deck(BytesIO(raw))
     parts = {}
     workbooks = {}
-    external_text_edits = {}
+    external_edits = {}
     changes = []
 
     for operation in patch.operations:
         if operation.target.key not in targets:
             raise ValueError(f"找不到目标对象：{operation.target.key}")
         slide, shape = targets[operation.target.key]
-        if not generated and not isinstance(operation, (ReplaceText, SetFont)):
-            raise ValueError("外部文稿目前支持普通文本框的单格式替换和文字框字体调整")
+        external_picture = not generated and isinstance(operation, MoveResize) and shape.shape_type == MSO_SHAPE_TYPE.PICTURE
+        if not generated and not (isinstance(operation, (ReplaceText, SetFont)) or external_picture):
+            raise ValueError("外部文稿支持普通文本框的文字替换、字体调整和顶层内嵌图片缩放。")
         if isinstance(operation, ReplaceText):
             change, node_path, replacement = _replace(slide, shape, operation, generated)
             changes.append(change)
             part_name = str(slide.part.partname).lstrip("/")
             parts[part_name] = slide.part
             if not generated:
-                external_text_edits.setdefault(part_name, []).append((node_path, replacement, False))
+                external_edits.setdefault(part_name, []).append((node_path, "text", replacement))
         elif isinstance(operation, SetFont):
             change, paths = _set_font(slide, shape, operation)
             changes.append(change)
             part_name = str(slide.part.partname).lstrip("/")
             parts[part_name] = slide.part
             if not generated:
-                external_text_edits.setdefault(part_name, []).extend(
-                    (path, operation.family, True) for path in paths
+                external_edits.setdefault(part_name, []).extend(
+                    (path, "font", operation.family) for path in paths
                 )
         elif isinstance(operation, MoveResize):
+            part_name = str(slide.part.partname).lstrip("/")
+            if external_picture:
+                transform = shape.element.spPr.xfrm
+                if transform is None or transform.off is None or transform.ext is None:
+                    raise ValueError("图片缺少独立的位置或尺寸属性。请在 PowerPoint 中调整后重新导入。")
+                tree = slide.element.getroottree()
+                for field, value in operation.changes().items():
+                    node, key = {"left": (transform.off, "x"), "top": (transform.off, "y"),
+                                 "width": (transform.ext, "cx"), "height": (transform.ext, "cy")}[field]
+                    external_edits.setdefault(part_name, []).append((tree.getelementpath(node), key, value))
             changes.extend(_move(shape, operation))
-            parts[str(slide.part.partname).lstrip("/")] = slide.part
+            parts[part_name] = slide.part
         else:
             change, chart_parts = _chart(shape, operation, sources)
             changes.append(change)
@@ -230,7 +245,7 @@ def apply_patch(
             changed_parts = [name for name in names if original.read(name) != candidate.read(name)]
             if not set(changed_parts) <= parts.keys():
                 raise ValueError("候选包包含未批准的部件变化")
-            for name, approved in external_text_edits.items():
+            for name, approved in external_edits.items():
                 _verify_external_slide(original.read(name), candidate.read(name), approved)
             for name, series in workbooks.items():
                 _verify_workbook(candidate.read(name), series)

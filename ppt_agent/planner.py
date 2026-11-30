@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 
 from pydantic import BaseModel, ValidationError
 
-from ppt_agent.schemas import ImageObservations
+from ppt_agent.schemas import DeckRepair, DeckSpec, ImageObservations, Outline, PatchProposal, VisualQuery
 
 
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
@@ -38,13 +38,33 @@ def _validate[T: BaseModel](step: str, response, schema: type[T]) -> T:
 @dataclass
 class ReplayPlanner:
     responses: dict[str, list[dict]]
+    builtin_demo: bool = False
 
     @classmethod
-    def load(cls, path: Path) -> "ReplayPlanner":
-        replay = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(replay, dict) or any(not isinstance(value, list) for value in replay.values()):
-            raise PlanningError("回放文件须按步骤提供响应列表")
-        return cls(replay)
+    def load(cls, path: Path, *, builtin_demo=False) -> "ReplayPlanner":
+        if path.suffix.lower() != ".json":
+            raise PlanningError("回放文件须是 JSON。Word、PDF、PPTX 等请用「选择材料」导入。")
+        try:
+            replay = json.loads(path.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError as exc:
+            raise PlanningError(f"回放 JSON 在第 {exc.lineno} 行、第 {exc.colno} 列格式有误。") from exc
+        except (UnicodeError, OSError) as exc:
+            raise PlanningError(f"无法读取回放文件 {path.name}。请检查文件位置并使用 UTF-8 JSON。") from exc
+        if not isinstance(replay, dict) or not replay or any(not isinstance(value, list) for value in replay.values()):
+            raise PlanningError("回放需要按步骤保存 JSON 响应列表，可参考随包的 agent_replay.json。")
+        schemas = {"outline": Outline, "deck": DeckSpec, "repair_deck": DeckRepair,
+                   "edit": PatchProposal, "repair_edit": PatchProposal, "visual_query": VisualQuery}
+        if not any(replay.get(step) for step in ("outline", "deck", "edit")):
+            raise PlanningError("回放文件需要包含 outline、deck 或 edit 的有效响应。")
+        for step, responses in replay.items():
+            if step not in schemas:
+                raise PlanningError(f"回放文件包含未识别的步骤：{step}")
+            for i, response in enumerate(responses, 1):
+                try:
+                    schemas[step].model_validate(response)
+                except ValidationError as exc:
+                    raise PlanningError(f"回放的 {step} 第 {i} 条响应结构有误，可参考随包样例。") from exc
+        return cls(replay, builtin_demo=builtin_demo)
 
     def has_response(self, step: str) -> bool:
         return bool(self.responses.get(step))

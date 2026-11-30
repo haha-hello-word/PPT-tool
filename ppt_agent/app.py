@@ -13,12 +13,14 @@ from PIL import ImageTk
 from ppt_agent import workflow
 from ppt_agent.dialogs import ImageDialog, TemplateDialog, open_font_dialog, open_model_dialog, open_theme_dialog
 from ppt_agent.fonts import discover_font, family_name, select_index
+from ppt_agent.local_edits import PictureScale, explicit_edit
+from ppt_agent.local_planner import LocalPlanner
 from ppt_agent.mcp_tools import ToolError, call_tools
 from ppt_agent.retrieval import rank_passages
 from ppt_agent.planner import ApiPlanner, ReplayPlanner
 from ppt_agent.pptx_io import inspect_deck
 from ppt_agent.qa import make_preview
-from ppt_agent.schemas import Brief, CheckReport, EditScope, ObjectRef
+from ppt_agent.schemas import Brief, CheckReport, EditScope, GEOMETRY_FIELDS, ObjectRef, Outline
 from ppt_agent.sources import SOURCE_FILETYPES, load_sources, planning_context
 from ppt_agent.templates import TemplateLibrary
 from ppt_agent.themes import THEMES, recommend_theme
@@ -26,16 +28,20 @@ from ppt_agent.versions import VersionStore
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "evals" / "fixtures"
+DEMO_REPLAY = FIXTURES / "agent_replay.json"
+DEMO_SOURCES = (FIXTURES / "notes.md", FIXTURES / "survey_v1.csv")
+DEMO_TOPIC = "课程数据整理工具调研"
 GENERATED = "本工具文稿"
 EXTERNAL = "外部文稿"
 OFFLINE = "离线回放"
+LOCAL = "本地生成"
 ONLINE = "在线模型"
 
 
 class Workbench:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("PPT Agent 0.4.1")
+        root.title("PPT Agent 0.6")
         root.geometry("1350x800")
         root.minsize(980, 680)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -55,7 +61,7 @@ class Workbench:
         self._active_mode = OFFLINE
         self.mode_note = tk.StringVar()
         self.api_notice = tk.StringVar()
-        self.replay_file = tk.StringVar(value=str(FIXTURES / "agent_replay.json"))
+        self.replay_file = tk.StringVar(value=str(DEMO_REPLAY))
         selected_font = discover_font()
         self.font_path = tk.StringVar(value=str(selected_font[0]) if selected_font else "")
         self.font_index = tk.StringVar(value=str(selected_font[1]) if selected_font else "0")
@@ -100,8 +106,8 @@ class Workbench:
     def _build(self):
         toolbar = ttk.Frame(self.root, padding=10)
         toolbar.pack(fill="x")
-        ttk.Label(toolbar, text="模型").pack(side="left")
-        self.mode_picker = ttk.Combobox(toolbar, textvariable=self.mode, values=(OFFLINE, ONLINE),
+        ttk.Label(toolbar, text="模式").pack(side="left")
+        self.mode_picker = ttk.Combobox(toolbar, textvariable=self.mode, values=(OFFLINE, LOCAL, ONLINE),
                                         state="readonly", width=9)
         self.mode_picker.pack(side="left", padx=5)
         self.model_settings = ttk.Button(toolbar, text="模型设置…", command=lambda: open_model_dialog(self))
@@ -221,6 +227,8 @@ class Workbench:
         ttk.Label(tab, text="改稿指令").pack(anchor="w")
         self.edit_text = tk.Text(tab, width=30, height=3, wrap="word")
         self.edit_text.pack(fill="x", pady=(2, 5))
+        ttk.Label(tab, text="例如：将图片放大 20%",
+                  wraplength=300).pack(anchor="w", pady=(0, 5))
         self.edit_button = ttk.Button(tab, text="生成改稿候选", command=self.edit, style="Primary.TButton")
         self.edit_button.pack(fill="x")
         self.pending = ttk.Combobox(tab, state="readonly", width=23)
@@ -279,6 +287,10 @@ class Workbench:
     def online_ready(self):
         return self.is_online and self.online_planner is not None
 
+    @property
+    def uses_demo_replay(self):
+        return self.mode.get() == OFFLINE and Path(self.replay_file.get()).resolve() == DEMO_REPLAY.resolve()
+
     def _invalidate_outline(self):
         self.outline = None
         self.illustrations.clear()
@@ -305,7 +317,10 @@ class Workbench:
             self.vision_button.pack_forget()
             self.replay_button.pack(side="left")
             self.demo_button.pack(fill="x", pady=2)
-            self.mode_note.set("离线回放使用演示材料或自己的回放文件。")
+            if self.mode.get() == LOCAL:
+                self.mode_note.set("本地生成从所选材料提取内容，无需 API。")
+            else:
+                self.mode_note.set(f"离线回放：{Path(self.replay_file.get()).name}")
         if self.online_ready:
             self.api_banner.pack(fill="x", padx=10, pady=(0, 8), before=self.panes)
         else:
@@ -340,11 +355,33 @@ class Workbench:
         self.status.set("已清除会话 API 配置并切回离线回放")
 
     def choose_replay(self):
-        file = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
-        if file:
-            self.replay_file.set(file)
-            self._invalidate_outline()
-            self._sync_controls()
+        if self.busy:
+            return
+        file = filedialog.askopenfilename(parent=self.root, title="选择回放 JSON",
+                                          initialdir=str(FIXTURES), filetypes=[("回放 JSON", "*.json"), ("所有文件", "*")])
+        if not file:
+            return
+        path = Path(file)
+        builtin = path.resolve() == DEMO_REPLAY.resolve()
+        try:
+            planner = ReplayPlanner.load(path, builtin_demo=builtin)
+        except ValueError as exc:
+            self._error(exc)
+            return
+        if builtin:
+            self.load_demo()
+            self.status.set("已加载问卷回放和配套材料，可生成大纲。")
+            return
+        self.replay_file.set(str(path))
+        self.mode.set(OFFLINE)
+        self._invalidate_outline()
+        if planner.has_response("outline"):
+            outline = Outline.model_validate(planner.responses["outline"][0])
+            self.brief_vars["slide_count"].set(str(len(outline.slides)))
+            if self.brief_vars["topic"].get() in ("", DEMO_TOPIC):
+                self.brief_vars["topic"].set(outline.slides[0].title)
+        self._sync_controls()
+        self.status.set(f"已加载回放 {path.name}。如回放引用材料，请一并选择对应文件。")
 
     def choose_font(self):
         open_font_dialog(self)
@@ -418,9 +455,24 @@ class Workbench:
     def choose_materials(self):
         if self.busy:
             return
-        files = filedialog.askopenfilenames(filetypes=SOURCE_FILETYPES)
-        if files:
-            self._set_materials([Path(file) for file in files])
+        files = filedialog.askopenfilenames(parent=self.root, title="选择课程材料", filetypes=SOURCE_FILETYPES)
+        if not files:
+            return
+        paths = [Path(file) for file in files]
+        generation = self.tabs.select() == str(self.generation)
+
+        def done(_):
+            switch_to_local = generation and self.uses_demo_replay and {p.resolve() for p in paths} != set(DEMO_SOURCES)
+            self._set_materials(paths)
+            if switch_to_local:
+                self.mode.set(LOCAL)
+            if generation and (not self.brief_vars["topic"].get().strip()
+                               or (switch_to_local and self.brief_vars["topic"].get() == DEMO_TOPIC)):
+                self.brief_vars["topic"].set(paths[0].stem)
+            note = "已切换到本地生成。" if switch_to_local else ""
+            self.status.set(f"已读取 {len(paths)} 份材料。{note}")
+
+        self._submit("正在读取所选材料…", lambda: load_sources(paths), done)
 
     def _set_materials(self, paths):
         if paths != self.paths:
@@ -434,11 +486,11 @@ class Workbench:
             return
         self.mode.set(OFFLINE)
         self.read_pictures.set(False)
-        self.replay_file.set(str(FIXTURES / "agent_replay.json"))
+        self.replay_file.set(str(DEMO_REPLAY))
         self.set_template(None, None)
-        self.brief_vars["topic"].set("课程数据整理工具调研")
+        self.brief_vars["topic"].set(DEMO_TOPIC)
         self.brief_vars["slide_count"].set("6")
-        self._set_materials([FIXTURES / "notes.md", FIXTURES / "survey_v1.csv"])
+        self._set_materials(list(DEMO_SOURCES))
 
     def run_example(self):
         if self.busy:
@@ -450,8 +502,10 @@ class Workbench:
         example.plan(on_ready=lambda: example.generate(example=True))
 
     def _planner(self):
+        if self.mode.get() == LOCAL:
+            return LocalPlanner()
         if not self.is_online:
-            return ReplayPlanner.load(Path(self.replay_file.get()))
+            return ReplayPlanner.load(Path(self.replay_file.get()), builtin_demo=self.uses_demo_replay)
         if not self.online_ready:
             raise ValueError("请在「模型设置…」应用在线 API 配置")
         return self.online_planner
@@ -513,14 +567,19 @@ class Workbench:
             return
         try:
             params = {name: var.get() for name, var in self.brief_vars.items()}
+            paths = self.paths.copy()
+            if self.uses_demo_replay and paths and (
+                params["topic"] != DEMO_TOPIC or params["slide_count"] != "6"
+                or {p.resolve() for p in paths} != set(DEMO_SOURCES)
+            ):
+                self.mode.set(LOCAL)
+            if self.mode.get() == LOCAL and paths and not params["topic"].strip():
+                params["topic"] = paths[0].stem
+                self.brief_vars["topic"].set(params["topic"])
             brief = Brief.model_validate(params)
-            if not self.paths:
+            if not paths and (self.mode.get() != OFFLINE or self.uses_demo_replay):
                 raise ValueError("请先选择材料")
-            paths, planner = self.paths.copy(), self._planner()
-            if (isinstance(planner, ReplayPlanner) and Path(self.replay_file.get()).resolve() ==
-                (FIXTURES / "agent_replay.json").resolve() and
-                (brief.topic != "课程数据整理工具调研" or {path.stem for path in paths} != {"notes", "survey_v1"})):
-                raise ValueError("内置回放使用问卷演示材料。可加载演示、选择自己的回放文件，或接入在线模型")
+            planner = self._planner()
         except Exception as exc:
             self._error(exc)
             return
@@ -676,7 +735,8 @@ class Workbench:
         if self.before is not None:
             for shape in self.before.slides[index].shapes:
                 name = (shape.text or shape.name).split("\n")[0]
-                self.objects.insert("end", f"{shape.shape_id} · {name}")
+                kind = {"text": "文字", "picture": "图片", "chart": "图表", "other": "图形"}[shape.kind]
+                self.objects.insert("end", f"{shape.shape_id} · {kind} · {name}")
         self.draw_previews()
 
     def draw_previews(self):
@@ -765,26 +825,38 @@ class Workbench:
             if self.before is None:
                 raise ValueError("请先在项目中选择页面")
             request = self.edit_text.get("1.0", "end").strip()
+            if not request:
+                raise ValueError("请填写改稿指令，例如「将图片放大 20%」。")
             version, generated = self.store.active()
             page_index = self.pages.current()
             page = inspect_deck(version.path).slides[page_index]
             if self.run_id:
                 raise ValueError("请先确认或放弃正在查看的候选")
+            selected = [page.shapes[index] for index in self.objects.curselection()]
+            if not selected:
+                raise ValueError("先在列表中选择允许改动的对象，再生成改稿候选。")
+            command = explicit_edit(request)
+            if isinstance(command, PictureScale):
+                if len(selected) != 1 or selected[0].kind != "picture":
+                    raise ValueError("请只选中一张标有「图片」的对象后再缩放。")
+                if not self.geometry_allowed.get():
+                    raise ValueError("已选中图片。请勾选「允许所选对象移动或缩放」。")
             scopes = []
-            for index in self.objects.curselection():
-                shape = page.shapes[index]
+            for shape in selected:
                 fields = set()
-                if shape.kind == "text":
+                if shape.kind == "text" and shape.text:
                     fields.add("text")
                 if generated and shape.chart_series:
                     fields.add("chart_series")
-                if generated and self.geometry_allowed.get() and shape.kind in {"text", "chart"}:
-                    fields.update(("left", "top", "width", "height"))
+                if self.geometry_allowed.get() and (shape.kind == "picture" or (generated and shape.kind in {"text", "chart"})):
+                    fields.update(GEOMETRY_FIELDS)
                 if fields:
                     scopes.append(EditScope(
                         target=ObjectRef(slide_id=page.slide_id, shape_id=shape.shape_id), fields=fields,
                     ))
-            planner, sources, store = self._planner(), load_sources(self.paths), self.store
+            if not scopes:
+                raise ValueError("所选对象没有可改字段。请选择文字、图表，或勾选图片的缩放权限。")
+            planner, paths, store = (LocalPlanner() if command else self._planner()), self.paths.copy(), self.store
             font = self._font() if generated else {}
         except Exception as exc:
             self._error(exc)
@@ -796,8 +868,11 @@ class Workbench:
             self.pending.set(run_id)
             self.restore_candidate()
 
-        self._submit("正在规划并检查改稿…",
-                     lambda: workflow.propose_edit(store, planner, request, scopes, sources, **font), done)
+        def work():
+            sources = {} if command else load_sources(paths)
+            return workflow.propose_edit(store, planner, request, scopes, sources, **font)
+
+        self._submit("正在规划并检查改稿…", work, done)
 
     def restore_candidate(self):
         run_id = self.pending.get()

@@ -8,6 +8,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from ppt_agent.layouts import BACKGROUND
+from ppt_agent.local_edits import permitted_template_bleed
 from ppt_agent.schemas import GEOMETRY_FIELDS, Change, ChartSeries, CheckReport, DeckSnapshot, Finding
 from ppt_agent.template_design import ART_PREFIX
 from ppt_agent.template_preview import ArtLayer
@@ -209,17 +210,18 @@ def check_edit(
     if expected != after.model_dump() or not changed_parts:
         raise ValueError("候选的结构差异与补丁不一致")
 
-    original_bounds = {
-        (slide.slide_id, shape.shape_id): shape.bounds_emu
+    original_shapes = {
+        (slide.slide_id, shape.shape_id): shape
         for slide in before.slides for shape in slide.shapes
     }
     findings = []
     for slide in after.slides:
         for shape in slide.shapes:
-            old = _outside(original_bounds[slide.slide_id, shape.shape_id], before)
+            original = original_shapes[slide.slide_id, shape.shape_id]
+            old = _outside(original.bounds_emu, before)
             new = _outside(shape.bounds_emu, after)
             excess = max(current - previous for previous, current in zip(old, new, strict=True))
-            if excess > 0:
+            if excess > 0 and not (generated and permitted_template_bleed(original, shape, before)):
                 findings.append(Finding(
                     code="out_of_bounds", slide_id=slide.slide_id, shape_id=shape.shape_id,
                     excess=excess, unit="EMU",
