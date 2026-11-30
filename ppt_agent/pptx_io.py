@@ -15,7 +15,7 @@ from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.dml import MSO_COLOR_TYPE, MSO_FILL
-from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
+from pptx.enum.shapes import PP_PLACEHOLDER
 from pptx.oxml.ns import qn
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Pt
@@ -25,7 +25,7 @@ from PIL import Image, ImageStat
 from ppt_agent import layouts
 from ppt_agent.media import Illustration
 from ppt_agent.template_design import (
-    ART_PREFIX, apply_visuals, copy_image_links, match_slots, reference_slide, reuse_text_shape, sample_run,
+    ART_PREFIX, apply_visuals, copy_image_links, is_embedded_picture, match_slots, reference_slide, reuse_text_shape, sample_run,
 )
 from ppt_agent.template_preview import background_design, shape_art, theme_palette
 from ppt_agent.themes import THEMES
@@ -87,7 +87,7 @@ def _add_text(slide, item: layouts.TextBox, font_name: str | None, *, placeholde
 
 
 def _add_chart(slide, series: ChartSeries, theme, has_picture: bool, font_name: str | None, *,
-               position=None, use_native_theme=False) -> None:
+               position=None, palette=None) -> None:
     data = CategoryChartData()
     data.categories = series.categories
     data.add_series(series.unit, series.values)
@@ -96,9 +96,21 @@ def _add_chart(slide, series: ChartSeries, theme, has_picture: bool, font_name: 
     shape.name = "chart"
     chart = shape.chart
     chart.has_legend = False
-    if not use_native_theme:
-        chart.series[0].format.fill.solid()
-        chart.series[0].format.fill.fore_color.rgb = RGBColor(*theme.accent)
+    accent = (palette or {}).get("accent1") or theme.accent
+    if sum(accent) > 640:
+        accent = theme.accent
+    chart.series[0].format.fill.solid()
+    chart.series[0].format.fill.fore_color.rgb = RGBColor(*accent)
+    if palette is not None:
+        background, _ = background_design(slide, palette)
+        color = background if background and sum(background) > 575 else (248, 250, 253)
+        properties = OxmlElement("c:spPr")
+        fill = OxmlElement("a:solidFill")
+        rgb = OxmlElement("a:srgbClr")
+        rgb.set("val", bytes(color).hex().upper())
+        fill.append(rgb)
+        properties.append(fill)
+        chart._chartSpace.insert_element_before(properties, "c:txPr", "c:externalData", "c:printSettings", "c:extLst")
     chart.value_axis.has_title = True
     chart.value_axis.axis_title.text_frame.text = series.unit
     if font_name is not None:
@@ -186,7 +198,12 @@ def build_deck(
                 parked += [scale_bounds(layouts.artwork_box(slide_spec, theme)), scale_bounds(layouts.credit_box(slide_spec, theme))]
             samples = (match_slots(reference, deck, items, [scale_bounds(item.position) for item in items], parked)
                        if reference is not None and not standard else [None] * len(items))
-            apply_visuals(reference, slide, {shape.shape_id for shape in samples if shape is not None})
+            protected = parked + [
+                (sample.left, sample.top, sample.width, sample.height) if sample is not None else scale_bounds(item.position)
+                for sample, item in zip(samples, items, strict=True)
+            ]
+            apply_visuals(reference, slide, {shape.shape_id for shape in samples if shape is not None},
+                          protected=protected, canvas=(deck.slide_width, deck.slide_height))
             ink = _template_ink(slide, deck)
             if any(sample is not None for sample in samples):
                 slots = []
@@ -210,7 +227,7 @@ def build_deck(
                       sample=sample, size_override=size_override)
         if slide_spec.chart:
             _add_chart(slide, read_series(sources, slide_spec.chart), theme, has_picture, font_name,
-                       position=chart_position, use_native_theme=template is not None)
+                       position=chart_position, palette=theme_palette(slide) if template is not None else None)
         if has_picture:
             _add_illustration(slide, slide_spec, theme, artwork, font_name, scale_bounds=scale_bounds, ink=ink)
 
@@ -309,6 +326,9 @@ def _inspect_shape(shape) -> ShapeSnapshot:
         result.kind = "chart"
         chart = shape.chart
         result.chart_type = chart.chart_type.name
+        background = chart._chartSpace.xpath("./c:spPr/a:solidFill/a:srgbClr")
+        if background:
+            result.chart_background = tuple(bytes.fromhex(background[0].get("val")))
         if chart.chart_type == XL_CHART_TYPE.COLUMN_CLUSTERED and len(chart.plots) == 1 and len(chart.series) == 1:
             current_series = chart.series[0]
             categories = [str(category.label) for category in chart.plots[0].categories]
@@ -320,7 +340,7 @@ def _inspect_shape(shape) -> ShapeSnapshot:
                 result.chart_series = ChartSeries(
                     categories=categories, values=values, unit=current_series.name or "数值"
                 )
-    elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+    elif is_embedded_picture(shape):
         result.kind = "picture"
         result.image_sha256 = sha256(shape.image.blob).hexdigest()
     elif shape.has_text_frame:

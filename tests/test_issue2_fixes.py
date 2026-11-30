@@ -121,7 +121,7 @@ def test_library_accepts_potx_and_online_ranking_uses_catalog_ids(tmp_path, monk
     science = library.import_file(potx)
     business = library.import_file(beta)
     assert library.search("科技")[0] == science
-    planner = ApiPlanner("https://example.com", "test", "test")
+    planner = ApiPlanner("https://example.com", "test", "test-distinct-credential")
 
     def good(self, step, prompt, context, schema):
         assert step == "rank_templates"

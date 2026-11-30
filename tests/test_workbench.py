@@ -442,3 +442,76 @@ def test_workbench_picture_edit_reports_selection_and_permission_then_stages(mon
         assert store.active()[0].path.read_bytes() == original.read_bytes()
     finally:
         app.close()
+
+
+def test_unsaved_draft_lists_images_and_saves_edit_history(monkeypatch, tmp_path):
+    from io import BytesIO
+    from PIL import Image
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor
+    from ppt_agent.media import Illustration
+    from ppt_agent.mcp_tools import ToolError
+    from ppt_agent.templates import TemplateLibrary
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    monkeypatch.setattr("ppt_agent.app.discover_font", lambda: None)
+    monkeypatch.setattr("ppt_agent.app.filedialog.askdirectory", lambda **kwargs: str(tmp_path))
+
+    def local_tools(_):
+        raise ToolError("使用本地检索")
+
+    monkeypatch.setattr("ppt_agent.app.call_tools", local_tools)
+    app = Workbench(root)
+    errors = []
+    monkeypatch.setattr(app, "_error", errors.append)
+    try:
+        app.load_demo()
+        app.plan()
+        _wait(app)
+        sample = BytesIO()
+        Image.new("RGB", (200, 100), (30, 90, 145)).save(sample, "PNG")
+        app.set_illustration(1, Illustration(sample.getvalue(), "封面图片"))
+        app.generate()
+        _wait(app)
+        assert not errors and app.store is None and app.draft.is_file()
+        app.tabs.select(app.project_tab)
+        app.turn_page(3)
+        assert "没有独立图片" in app.object_hint.get()
+        assert any("图表" in label for label in app.objects.get(0, "end"))
+        app.turn_page(-3)
+        position = next(i for i, label in enumerate(app.objects.get(0, "end")) if " · 图片 · " in label)
+        original_width = app.after.slides[0].shapes[position].bounds_emu[2]
+        app.objects.selection_set(position)
+        app.geometry_allowed.set(True)
+        app.edit_text.insert("1.0", "将图片缩小到 80%")
+        app.edit_button.invoke()
+        _wait(app)
+        assert not errors and app.session_project and app.run_id
+        assert app.after.slides[0].shapes[position].bounds_emu[2] == round(original_width * .8)
+        app.confirm()
+        _wait(app)
+        assert len(app.store.status()["versions"]) == 2
+        app.save_draft()
+        _wait(app)
+        assert not errors and not app.session_project and len(app.store.status()["versions"]) == 2
+        assert app.store.root.parent == tmp_path
+        app.checkout(undo=True)
+        _wait(app)
+        assert app.before.slides[0].shapes[position].bounds_emu[2] == original_width
+        style = tmp_path / "浅色课堂.pptx"
+        template = Presentation()
+        sample_slide = template.slides.add_slide(template.slide_layouts[6])
+        sample_slide.background.fill.solid()
+        sample_slide.background.fill.fore_color.rgb = RGBColor(231, 241, 249)
+        template.save(style)
+        library = TemplateLibrary(tmp_path / "template-library")
+        entry = library.import_file(style)
+        app._stage_document_template(library.root, entry)
+        _wait(app)
+        assert not errors and app.run_id and "浅色课堂" in app.report.get("1.0", "end")
+        assert app.after.slides[0].background == (231, 241, 249)
+    finally:
+        app.close()

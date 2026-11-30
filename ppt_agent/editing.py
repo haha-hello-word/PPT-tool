@@ -20,6 +20,7 @@ from ppt_agent.schemas import (
     Change, ChartSeries, CheckReport, MoveResize, Patch, ReplaceText, SetFont, UpdateChart,
 )
 from ppt_agent.sources import SourceIndex, read_series
+from ppt_agent.template_design import is_embedded_picture
 
 
 def _replace(slide, shape, operation: ReplaceText, generated: bool):
@@ -192,7 +193,7 @@ def apply_patch(
         if operation.target.key not in targets:
             raise ValueError(f"找不到目标对象：{operation.target.key}")
         slide, shape = targets[operation.target.key]
-        external_picture = not generated and isinstance(operation, MoveResize) and shape.shape_type == MSO_SHAPE_TYPE.PICTURE
+        external_picture = not generated and isinstance(operation, MoveResize) and is_embedded_picture(shape)
         if not generated and not (isinstance(operation, (ReplaceText, SetFont)) or external_picture):
             raise ValueError("外部文稿支持普通文本框的文字替换、字体调整和顶层内嵌图片缩放。")
         if isinstance(operation, ReplaceText):

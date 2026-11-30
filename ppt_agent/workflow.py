@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory, mkdtemp
+from zipfile import ZipFile
 
 from PIL import Image
 
@@ -19,9 +20,10 @@ from ppt_agent.themes import ThemeName
 from ppt_agent.editing import apply_patch
 from ppt_agent.pptx_io import _pending_output, build_deck, inspect_deck
 from ppt_agent.qa import LayoutError, check_generation, fitting_font_sizes
+from ppt_agent.restyle import restyle_deck
 from ppt_agent.schemas import (
     Brief, CheckReport, DeckRepair, DeckSpec, EditScope, ObjectRef, Outline, Patch, PatchProposal, ReplaceText, SetFont,
-    UpdateChart, VisualQuery,
+    TemplateApplication, UpdateChart, VisualQuery,
 )
 from ppt_agent.sources import SourceIndex, planning_context, read_series
 from ppt_agent.versions import ExistingProjectError, VersionStore, digest
@@ -288,6 +290,44 @@ def save_new_project(directory: Path, source: Path, *, generated: bool) -> Versi
     except ExistingProjectError:
         child = Path(mkdtemp(prefix="PPT项目-", dir=directory))
         return initialize(child, source, generated=generated)
+
+
+def save_session_project(directory: Path, store: VersionStore) -> VersionStore:
+    """Persist the draft's approved versions and pending candidates without overwriting another project."""
+    directory.mkdir(parents=True, exist_ok=True)
+    child = Path(mkdtemp(prefix="PPT项目-", dir=directory))
+    try:
+        shutil.copytree(store.root, child, dirs_exist_ok=True)
+        return VersionStore(child)
+    except BaseException:
+        shutil.rmtree(child, ignore_errors=True)
+        raise
+
+
+def stage_template(store: VersionStore, template: bytes, name: str) -> str:
+    version, _ = store.active()
+    if digest(version.path) != version.sha256:
+        raise ValueError("原文稿已被修改，请重新打开项目。")
+    before = inspect_deck(version.path)
+    with TemporaryDirectory(dir=store.root) as directory:
+        path = Path(directory) / "template.pptx"
+        updated, skipped = restyle_deck(version.path, template, path)
+        after = inspect_deck(path)
+        if (before.width_emu, before.height_emu) != (after.width_emu, after.height_emu):
+            raise ValueError("模板候选改变了原文稿的画布尺寸。")
+        for original, styled in zip(before.slides, after.slides, strict=True):
+            ids = {shape.shape_id for shape in original.shapes}
+            if original.slide_id != styled.slide_id or [shape for shape in styled.shapes if shape.shape_id in ids] != original.shapes:
+                raise ValueError("模板候选改变了原文稿的内容或对象位置。")
+        with ZipFile(version.path) as old, ZipFile(path) as new:
+            changed = sorted(name for name in new.namelist()
+                             if name not in old.namelist() or old.read(name) != new.read(name))
+        summary = f"已按模板「{name}」为 {updated} 页生成套用候选。原有文字、图表和图片均保留。"
+        if skipped:
+            summary += f"有 {skipped} 页为保持可读性而保留了原背景。"
+        return store.stage(TemplateApplication(base_version_id=version.version_id, base_sha256=version.sha256,
+                                                template_name=name), path, CheckReport(changes=[], changed_parts=changed,
+                                                                                            summary=summary))
 
 
 def export_pptx(source: Path, output: Path, *, store: VersionStore | None = None) -> Path:

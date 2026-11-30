@@ -88,6 +88,7 @@ class ShapeSnapshot(Contract):
     image_sha256: str | None = None
     chart_type: str | None = None
     chart_series: ChartSeries | None = None
+    chart_background: RGB | None = None
 
 
 class SlideSnapshot(Contract):
@@ -185,6 +186,12 @@ class Patch(Contract):
     operations: list[EditOperation] = Field(min_length=1)
 
 
+class TemplateApplication(Contract):
+    base_version_id: Text
+    base_sha256: SHA256
+    template_name: Text
+
+
 class Change(Contract):
     target: ObjectRef
     field: EditField
@@ -196,6 +203,7 @@ class CheckReport(Contract):
     changes: list[Change]
     changed_parts: list[str]
     unverified: list[str] = Field(default_factory=list)
+    summary: str = ""
 
 
 class Brief(Contract):

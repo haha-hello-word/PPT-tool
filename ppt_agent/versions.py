@@ -9,7 +9,11 @@ import shutil
 import sqlite3
 from uuid import uuid4
 
-from ppt_agent.schemas import CheckReport, Patch
+from pydantic import TypeAdapter
+
+from ppt_agent.schemas import CheckReport, Patch, TemplateApplication
+
+CandidatePatch = TypeAdapter(Patch | TemplateApplication)
 
 
 @dataclass(frozen=True)
@@ -97,7 +101,7 @@ class VersionStore:
             project = self._project(db)
             return self._version(db, project["active_id"]), bool(project["generated"])
 
-    def stage(self, patch: Patch, candidate: Path, report: CheckReport) -> str:
+    def stage(self, patch: Patch | TemplateApplication, candidate: Path, report: CheckReport) -> str:
         run_id = uuid4().hex
         destination = self.root / "candidates" / f"{run_id}.pptx"
         try:
@@ -172,7 +176,7 @@ class VersionStore:
                     {
                         **dict(row),
                         "report": CheckReport.model_validate_json(row["report"]).model_dump(mode="json"),
-                        "patch": Patch.model_validate_json(row["patch"]).model_dump(mode="json"),
+                        "patch": CandidatePatch.validate_json(row["patch"]).model_dump(mode="json"),
                     }
                     for row in db.execute("SELECT * FROM candidates ORDER BY rowid")
                 ],

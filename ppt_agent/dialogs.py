@@ -43,7 +43,12 @@ def open_model_dialog(app):
     choice.bind("<<ComboboxSelected>>", switch)
     for name, var in (("API 地址", base), ("模型名称", model), ("API 密钥（仅当前会话）", secret)):
         ttk.Label(frame, text=name).pack(anchor="w")
-        ttk.Entry(frame, textvariable=var, width=54, show="*" if var is secret else "").pack(fill="x", pady=(0, 7))
+        entry = ttk.Entry(frame, textvariable=var, width=54, show="*" if var is secret else "",
+                          exportselection=var is not secret)
+        entry.pack(fill="x", pady=(0, 7))
+        if var is secret:
+            entry.bind("<<Copy>>", lambda _: "break")
+            entry.bind("<<Cut>>", lambda _: "break")
 
     if active:
         ttk.Label(frame, text="已配置会话密钥。重新应用配置需输入密钥。").pack(anchor="w", pady=(0, 6))
@@ -177,6 +182,11 @@ class ImageDialog:
         if self.app.busy or not self.app.is_online:
             return
         page, topic, outline = self.page, self.app.brief_vars["topic"].get(), self.outline
+        try:
+            self.app.guard_credentials(query, topic)
+        except ValueError as exc:
+            self.app._error(exc)
+            return
 
         def work():
             chosen = workflow.suggest_visual_query(planner, outline, page, topic) if planner else query
@@ -316,11 +326,12 @@ def open_font_dialog(app):
 
 
 class TemplateDialog:
-    def __init__(self, app):
+    def __init__(self, app, *, on_adopt=None):
         self.app = app
+        self.on_adopt = on_adopt or app.set_template
         self.entries = []
         self.window = window = tk.Toplevel(app.root)
-        window.title("本地 PPT 模板库")
+        window.title("为当前文稿套用模板" if on_adopt else "本地 PPT 模板库")
         window.transient(app.root)
         frame = ttk.Frame(window, padding=14)
         frame.pack(fill="both", expand=True)
@@ -351,7 +362,8 @@ class TemplateDialog:
         ttk.Label(frame, textvariable=self.note, wraplength=590).pack(anchor="w", pady=7)
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x")
-        ttk.Button(buttons, text="改用内置风格", command=self.use_builtin).pack(side="left")
+        if on_adopt is None:
+            ttk.Button(buttons, text="改用内置风格", command=self.use_builtin).pack(side="left")
         ttk.Button(buttons, text="采用所选模板", style="Primary.TButton", command=self.adopt).pack(side="right")
         window.grab_set()
         self.refresh(scan_if_empty=True)
@@ -430,8 +442,8 @@ class TemplateDialog:
     def adopt(self):
         found = self.matches.curselection()
         if not self.app.busy and found:
-            self.app.set_template(self.app.template_directory, self.entries[found[0]])
             self.window.destroy()
+            self.on_adopt(self.app.template_directory, self.entries[found[0]])
 
     def use_builtin(self):
         if not self.app.busy:

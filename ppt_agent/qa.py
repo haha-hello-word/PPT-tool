@@ -157,6 +157,8 @@ def _preview(snapshot, slide_id, font_path, font_index):
                 _paint_art(image, art, scale)
             continue
         left, top, width, height = (round(value * scale) for value in shape.bounds_emu)
+        if shape.chart_background and width > 0 and height > 0:
+            draw.rectangle((left, top, left + width, top + height), fill=shape.chart_background)
         if shape.chart_series and font_data is not None:
             font = scaled_font(16)
             _draw_chart(draw, shape.chart_series, (left, top, width, height), font, shape.color)

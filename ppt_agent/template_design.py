@@ -1,6 +1,7 @@
 """Reuse the visual parts of a reference slide while replacing sample content."""
 
 from copy import deepcopy
+from io import BytesIO
 from itertools import product
 
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
@@ -18,6 +19,24 @@ def _bounds(shape):
 
 def _has_area(shape):
     return all(value is not None for value in _bounds(shape)) and shape.width > 0 and shape.height > 0
+
+
+def is_embedded_picture(shape):
+    return shape.element.tag == qn("p:pic") and any(
+        blip.get(qn("r:embed")) for blip in shape.element.iter(qn("a:blip"))
+    )
+
+
+def overlaps_content(bounds, protected, canvas):
+    x, y, width, height = bounds
+    if min(width, height) <= 0 or width * height >= .65 * canvas[0] * canvas[1]:
+        return False
+    for left, top, other_width, other_height in protected:
+        overlap_width = max(0, min(x + width, left + other_width) - max(x, left))
+        overlap_height = max(0, min(y + height, top + other_height) - max(y, top))
+        if overlap_width * overlap_height > .1 * min(width * height, other_width * other_height):
+            return True
+    return False
 
 
 def _text_slots(slide, deck):
@@ -61,7 +80,14 @@ def copy_image_links(element, source, target):
                 continue
             relation = source.part.rels.get(value)
             if relation is not None and relation.reltype == RT.IMAGE and not relation.is_external:
-                node.set(attribute, target.part.relate_to(relation.target_part, RT.IMAGE))
+                if source.part.package is target.part.package:
+                    node.set(attribute, target.part.relate_to(relation.target_part, RT.IMAGE))
+                else:
+                    try:
+                        _, link = target.part.get_or_add_image_part(BytesIO(relation.target_part.blob))
+                        node.set(attribute, link)
+                    except (OSError, ValueError):
+                        del node.attrib[attribute]
             else:
                 del node.attrib[attribute]
 
@@ -103,7 +129,7 @@ def _clean_graphic(element):
     return True
 
 
-def apply_visuals(reference, target, selected_slots):
+def apply_visuals(reference, target, selected_slots, *, protected=(), canvas=None):
     if reference is None:
         return
     for name in ("showMasterSp",):
@@ -122,13 +148,31 @@ def apply_visuals(reference, target, selected_slots):
                 container.replace(existing, copied)
             else:
                 container.insert_element_before(copied, before, "p:timing", "p:extLst")
+    append_artwork(reference, target, selected_slots, protected=protected, canvas=canvas)
+
+
+def append_artwork(reference, target, selected_slots=(), *, protected=(), canvas=None, scale=(1, 1), behind=False):
+    count = 0
     for shape in reference.shapes:
         if shape.shape_id in selected_slots:
+            continue
+        bounds = tuple(round(value * factor) for value, factor in zip(_bounds(shape), scale * 2)) if _has_area(shape) else None
+        if bounds and canvas and overlaps_content(bounds, protected, canvas):
             continue
         copied = deepcopy(shape.element)
         if _clean_graphic(copied):
             copy_image_links(copied, reference, target)
-            _append_shape(target, copied, art=True)
+            if copied.tag == qn("p:pic") and not any(node.get(qn("r:embed")) for node in copied.iter(qn("a:blip"))):
+                continue
+            art = _append_shape(target, copied, art=True)
+            if scale != (1, 1) and bounds:
+                art.left, art.top, art.width, art.height = bounds
+            if behind:
+                tree = target.shapes._spTree
+                tree.remove(copied)
+                tree.insert(2 + count, copied)
+            count += 1
+    return count
 
 
 def match_slots(reference, deck, items, defaults, parked):

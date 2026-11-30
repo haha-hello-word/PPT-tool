@@ -41,7 +41,7 @@ ONLINE = "在线模型"
 class Workbench:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("PPT Agent 0.6")
+        root.title("PPT Agent 0.7")
         root.geometry("1350x800")
         root.minsize(980, 680)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -220,6 +220,10 @@ class Workbench:
         actions.pack(fill="x", pady=5)
         ttk.Button(actions, text="打开项目", command=self.open_project).pack(side="left")
         ttk.Button(actions, text="导入外部 PPTX", command=self.import_pptx).pack(side="left", padx=4)
+        self.apply_template_button = ttk.Button(actions, text="套用模板…", command=self.apply_template_to_document)
+        self.apply_template_button.pack(side="left")
+        self.object_hint = tk.StringVar(value="生成草稿或打开项目后可选择当前页对象。")
+        ttk.Label(tab, textvariable=self.object_hint, wraplength=305).pack(anchor="w", pady=(0, 4))
         ttk.Label(tab, text="允许修改的当前页对象（可多选）").pack(anchor="w")
         self.objects = tk.Listbox(tab, height=5, width=32, selectmode="extended", exportselection=False)
         self.objects.pack(fill="x", pady=3)
@@ -256,7 +260,10 @@ class Workbench:
 
     def _error(self, exc):
         self.status.set("操作暂停，请查看原因")
-        messagebox.showerror("PPT Agent", str(exc), parent=self.root)
+        detail = str(exc)
+        if self.online_planner and self.online_planner.contains_key(detail):
+            detail = "操作未完成。为保护当前 API 密钥，详细错误已隐藏。"
+        messagebox.showerror("PPT Agent", detail, parent=self.root)
 
     def _submit(self, label, work, done):
         if self.busy:
@@ -290,6 +297,14 @@ class Workbench:
     @property
     def uses_demo_replay(self):
         return self.mode.get() == OFFLINE and Path(self.replay_file.get()).resolve() == DEMO_REPLAY.resolve()
+
+    def guard_credentials(self, *values):
+        if self.online_planner and self.online_planner.contains_key(values):
+            raise ValueError("内容包含当前 API 密钥。请移除后重试。")
+
+    @property
+    def session_project(self):
+        return self.store is not None and self.store.root.is_relative_to(Path(self.temp.name).resolve())
 
     def _invalidate_outline(self):
         self.outline = None
@@ -332,7 +347,9 @@ class Workbench:
             (self.demo_button, not self.busy), (self.replay_button, not self.busy),
             (self.example_button, not self.busy),
             (self.vision_button, not self.busy and self.online_ready), (self.plan_button, ready),
-            (self.generate_button, ready and self.outline is not None), (self.edit_button, ready and self.store is not None),
+            (self.generate_button, ready and self.outline is not None),
+            (self.edit_button, not self.busy and (self.store is not None or self.draft is not None)),
+            (self.apply_template_button, not self.busy and not self.run_id and (self.store is not None or self.draft is not None)),
         ):
             widget.state(["!disabled" if enabled else "disabled"])
 
@@ -409,11 +426,11 @@ class Workbench:
         if self.run_id:
             self.status.set("请先确认或放弃当前改稿候选，再修改字体")
             return
-        snapshot = self.after if self.draft else self.before
+        snapshot = self.before or self.after
         page = max(self.pages.current(), 0)
         slide_id = snapshot.slides[page].slide_id if snapshot and scope == "当前页面" else None
         font = {"font_path": choice[0], "font_index": choice[1]} if choice else {}
-        if self.draft:
+        if self.draft and self.store is None:
             original = self.draft
             updated = Path(self.temp.name) / f"{uuid4().hex}.pptx"
 
@@ -446,10 +463,29 @@ class Workbench:
         if not self.busy:
             TemplateDialog(self)
 
+    def apply_template_to_document(self):
+        if not self.busy and not self.run_id and (self.store is not None or self.draft is not None):
+            TemplateDialog(self, on_adopt=self._stage_document_template)
+
+    def _stage_document_template(self, directory, entry):
+        try:
+            self.guard_credentials(entry.name)
+        except ValueError as exc:
+            self._error(exc)
+            return
+        store, draft, page = self.store, self.draft, self.pages.current()
+
+        def work():
+            template = TemplateLibrary(directory).read(entry)
+            editable = store or workflow.initialize(Path(self.temp.name) / uuid4().hex, draft, generated=True)
+            run = workflow.stage_template(editable, template, entry.name)
+            return editable, run
+
+        self._submit("正在套用模板并检查内容…", work, lambda result: self._show_edit_candidate(result, page))
+
     def set_template(self, directory, entry):
         self.selected_template = (directory, entry) if entry is not None else None
         self.template_label.set(entry.name[:16] if entry else "内置风格")
-        self.draft = None
         self.status.set(f"已选用 {entry.name}，生成时将使用其母版和版式" if entry else "已切换到内置风格")
 
     def choose_materials(self):
@@ -567,6 +603,7 @@ class Workbench:
             return
         try:
             params = {name: var.get() for name, var in self.brief_vars.items()}
+            self.guard_credentials(params, self.theme_keyword.get())
             paths = self.paths.copy()
             if self.uses_demo_replay and paths and (
                 params["topic"] != DEMO_TOPIC or params["slide_count"] != "6"
@@ -590,6 +627,7 @@ class Workbench:
 
         def work():
             sources = load_sources(paths)
+            self.guard_credentials(planning_context(sources))
             evidence_sources = workflow.describe_material_images(planner, sources) if use_vision else sources
             materials = planning_context(evidence_sources)
             try:
@@ -629,6 +667,7 @@ class Workbench:
         try:
             font = self._font()
             planner = self._planner()
+            self.guard_credentials(self.brief_vars["topic"].get())
         except Exception as exc:
             self._error(exc)
             return
@@ -640,7 +679,13 @@ class Workbench:
         output = Path(self.temp.name) / f"{uuid4().hex}.pptx"
 
         def done(snapshot):
+            self.store, self.run_id = None, None
+            self.pending["values"] = ()
+            self.history["values"] = ()
+            self.pending.set("")
+            self.history.set("")
             self.draft = output
+            self.project_label.set("未保存草稿 · 可直接改稿")
             self._display(None, snapshot)
             verdict = ("已通过当前字体下的排版检查。" if font["font_path"] else
                        "已完成结构检查。当前预览显示图片和背景，可选择本地字体查看完整文字排版。")
@@ -649,7 +694,7 @@ class Workbench:
             if example:
                 verdict = "示例已生成。第 4 页是用随包 CSV 生成的柱状图。可用「页面总览」浏览，再点击「直接导出 PPTX…」。\n\n" + verdict
             self._text(self.report, verdict + f" 共 {len(snapshot.slides)} 页。用「上一页」「下一页」或「页面总览」浏览。")
-            self.status.set("一键示例已生成" if example else "生成候选等待确认")
+            self.status.set("一键示例已生成" if example else "草稿已生成，可直接改稿或保存项目")
 
         def work():
             template = TemplateLibrary(selected_template[0]).read(selected_template[1]) if selected_template else None
@@ -666,12 +711,13 @@ class Workbench:
             return
         directory = filedialog.askdirectory(title="选择项目存放目录")
         if directory:
-            draft = self.draft
+            draft, session = self.draft, self.store if self.session_project else None
             def done(store):
                 self._opened(store)
                 self.status.set(f"新项目已保存到 {store.root}")
             self._submit("正在保存项目…",
-                         lambda: workflow.save_new_project(Path(directory), draft, generated=True), done)
+                         lambda: workflow.save_session_project(Path(directory), session) if session else
+                         workflow.save_new_project(Path(directory), draft, generated=True), done)
 
     def open_project(self):
         if self.busy:
@@ -694,9 +740,13 @@ class Workbench:
         self.tabs.select(self.project_tab)
         self.refresh_project()
 
-    def refresh_project(self):
+    def refresh_project(self, page=None):
         version, generated = self.store.active()
-        self.project_label.set(f"{self.store.root.name} · {GENERATED if generated else EXTERNAL}")
+        if self.session_project:
+            self.draft = version.path
+            self.project_label.set("未保存草稿 · 版本保存在本次会话")
+        else:
+            self.project_label.set(f"{self.store.root.name} · {GENERATED if generated else EXTERNAL}")
         state = self.store.status()
         self.candidates = {c["id"]: c for c in state["candidates"] if c["state"] == "pending"}
         self.pending["values"] = list(self.candidates)
@@ -704,7 +754,7 @@ class Workbench:
         self.history["values"] = [v["id"] for v in reversed(state["versions"])]
         self.history.set(version.version_id)
         self.run_id = None
-        self._display(inspect_deck(version.path), None)
+        self._display(inspect_deck(version.path), None, max(0, page) if page is not None else 0)
         self._text(self.report, "")
         self.status.set("项目已打开，可选择页面和对象")
 
@@ -732,11 +782,16 @@ class Workbench:
         self.next_page.state(["!disabled" if index < total - 1 else "disabled"])
         self.overview.state(["!disabled"])
         self.objects.delete(0, "end")
-        if self.before is not None:
-            for shape in self.before.slides[index].shapes:
+        editable = self.before or (self.after if self.draft else None)
+        if editable is not None:
+            shapes = editable.slides[index].shapes
+            for shape in shapes:
                 name = (shape.text or shape.name).split("\n")[0]
                 kind = {"text": "文字", "picture": "图片", "chart": "图表", "other": "图形"}[shape.kind]
                 self.objects.insert("end", f"{shape.shape_id} · {kind} · {name}")
+            photos = sum(shape.kind == "picture" for shape in shapes)
+            self.object_hint.set(f"当前页有 {photos} 张可选图片。" if photos else
+                                 "当前页没有独立图片。可切换到含图片的页面；柱状图属于图表。")
         self.draw_previews()
 
     def draw_previews(self):
@@ -819,23 +874,28 @@ class Workbench:
         window.preview_images = photos
 
     def edit(self):
-        if self.busy or self.store is None:
+        if self.busy or (self.store is None and self.draft is None):
             return
         try:
-            if self.before is None:
+            snapshot = self.before or self.after
+            if snapshot is None:
                 raise ValueError("请先在项目中选择页面")
             request = self.edit_text.get("1.0", "end").strip()
+            self.guard_credentials(request)
             if not request:
                 raise ValueError("请填写改稿指令，例如「将图片放大 20%」。")
-            version, generated = self.store.active()
+            store, draft = self.store, self.draft
+            generated = store.active()[1] if store else True
             page_index = self.pages.current()
-            page = inspect_deck(version.path).slides[page_index]
+            page = snapshot.slides[page_index]
             if self.run_id:
                 raise ValueError("请先确认或放弃正在查看的候选")
+            command = explicit_edit(request)
+            if isinstance(command, PictureScale) and not any(shape.kind == "picture" for shape in page.shapes):
+                raise ValueError("当前页没有独立图片。请翻到含图片的页；柱状图和模板背景不属于可缩放图片。")
             selected = [page.shapes[index] for index in self.objects.curselection()]
             if not selected:
                 raise ValueError("先在列表中选择允许改动的对象，再生成改稿候选。")
-            command = explicit_edit(request)
             if isinstance(command, PictureScale):
                 if len(selected) != 1 or selected[0].kind != "picture":
                     raise ValueError("请只选中一张标有「图片」的对象后再缩放。")
@@ -856,23 +916,26 @@ class Workbench:
                     ))
             if not scopes:
                 raise ValueError("所选对象没有可改字段。请选择文字、图表，或勾选图片的缩放权限。")
-            planner, paths, store = (LocalPlanner() if command else self._planner()), self.paths.copy(), self.store
+            planner, paths = (LocalPlanner() if command else self._planner()), self.paths.copy()
             font = self._font() if generated else {}
         except Exception as exc:
             self._error(exc)
             return
 
-        def done(result):
-            run_id, _ = result
-            self.refresh_project()
-            self.pending.set(run_id)
-            self.restore_candidate()
-
         def work():
             sources = {} if command else load_sources(paths)
-            return workflow.propose_edit(store, planner, request, scopes, sources, **font)
+            self.guard_credentials(planning_context(sources))
+            editable = store or workflow.initialize(Path(self.temp.name) / uuid4().hex, draft, generated=True)
+            run, _ = workflow.propose_edit(editable, planner, request, scopes, sources, **font)
+            return editable, run
 
-        self._submit("正在规划并检查改稿…", work, done)
+        self._submit("正在规划并检查改稿…", work, lambda result: self._show_edit_candidate(result, page_index))
+
+    def _show_edit_candidate(self, result, page):
+        self.store, run_id = result
+        self.refresh_project(page)
+        self.pending.set(run_id)
+        self.restore_candidate()
 
     def restore_candidate(self):
         run_id = self.pending.get()
@@ -885,14 +948,18 @@ class Workbench:
             candidate = self.store.root / "candidates" / f"{run_id}.pptx"
             after = inspect_deck(candidate if candidate.exists() else versions / f"{run_id}.pptx")
             report = CheckReport.model_validate(item["report"])
-            first = report.changes[0].target.slide_id
-            page = next(i for i, slide in enumerate(before.slides) if slide.slide_id == first)
+            page = max(0, self.pages.current())
+            if report.changes:
+                first = report.changes[0].target.slide_id
+                page = next(i for i, slide in enumerate(before.slides) if slide.slide_id == first)
             self._display(before, after, page)
             self.run_id = run_id
             changes = [
                 f"{c.target.slide_id}/{c.target.shape_id} {c.field}\n"
                 f"{c.before}\n→ {c.after}" for c in report.changes
             ]
+            if report.summary:
+                changes.insert(0, report.summary)
             changes.append("受影响文件部件\n" + "\n".join(report.changed_parts))
             if report.unverified:
                 changes.append("待人工检查\n" + "\n".join(report.unverified))
@@ -924,6 +991,8 @@ class Workbench:
         if not self.busy and self.store is not None:
             version, _ = self.store.active()
             self._export(version.path)
+        elif not self.busy and self.draft is not None:
+            self._export(self.draft)
 
     def _export(self, source):
         name = filedialog.asksaveasfilename(defaultextension=".pptx", filetypes=[("PowerPoint", "*.pptx")])
