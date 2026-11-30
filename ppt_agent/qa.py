@@ -136,6 +136,8 @@ def check_edit(
             shape["bounds_emu"] = tuple(bounds)
         else:
             shape[change.field] = change.after.model_dump() if isinstance(change.after, ChartSeries) else change.after
+            if change.field == "font_families":
+                shape["font_name"] = change.after[0]
     if expected != after.model_dump() or not changed_parts:
         raise ValueError("候选的结构差异与补丁不一致")
 
@@ -173,6 +175,8 @@ def check_edit(
         findings.extend(_text_findings(after, affected, font_path, font_index, before))
     elif affected:
         unverified.append("文本排版测量")
+    if any(change.field == "font_families" for change in changes):
+        unverified.append("请核对换字体后的换行和字形")
     if findings:
         raise LayoutError(findings)
     return CheckReport(changes=changes, changed_parts=changed_parts, unverified=unverified)

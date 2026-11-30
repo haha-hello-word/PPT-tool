@@ -1,3 +1,4 @@
+import gc
 from pathlib import Path
 from time import monotonic, sleep
 import tkinter as tk
@@ -6,6 +7,13 @@ import pytest
 
 from ppt_agent.app import FIXTURES, Workbench
 from ppt_agent.pptx_io import inspect_deck
+
+
+@pytest.fixture(autouse=True)
+def collect_closed_tk_windows():
+    yield
+    # Tcl objects belong to the thread that created the window.
+    gc.collect()
 
 
 def _wait(app):
@@ -113,5 +121,74 @@ def test_page_navigation_without_local_font(monkeypatch):
         assert len(choices) == 6
         choices[3].invoke()
         assert app.page_label.get() == "4 / 6"
+    finally:
+        app.close()
+
+
+def test_workbench_template_font_and_save_into_existing_directory(tmp_path, monkeypatch):
+    from tkinter import ttk
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor
+    from ppt_agent import workflow
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+
+    seed = tmp_path / "环保组模板.pptx"
+    template = Presentation()
+    master = template.slide_masters[0]
+    master.background.fill.solid()
+    master.background.fill.fore_color.rgb = RGBColor(21, 99, 81)
+    template.save(seed)
+    directory = tmp_path / "项目成果"
+    original = workflow.initialize(directory, seed, generated=True)
+    old_db = original.database.read_bytes()
+    export = directory / "本次提交.pptx"
+    monkeypatch.setenv("PPT_AGENT_TEMPLATE_DIR", str(tmp_path / "template-workspace"))
+    monkeypatch.setattr("ppt_agent.app.discover_font", lambda: None)
+    monkeypatch.setattr("ppt_agent.app.filedialog.askdirectory", lambda **kwargs: str(directory))
+    monkeypatch.setattr("ppt_agent.app.filedialog.asksaveasfilename", lambda **kwargs: str(export))
+    monkeypatch.setattr("ppt_agent.dialogs.filedialog.askopenfilenames", lambda **kwargs: (str(seed),))
+    monkeypatch.setattr("ppt_agent.fonts.locate_family", lambda _: None)
+    app = Workbench(root)
+    monkeypatch.setattr(app, "_error", lambda exc: pytest.fail(str(exc)))
+
+    def descendants(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from descendants(child)
+
+    try:
+        app.load_demo()
+        app.plan()
+        _wait(app)
+        app.open_templates()
+        _wait(app)
+        window = next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+        widgets = list(descendants(window))
+        next(button for button in widgets if isinstance(button, ttk.Button) and button["text"] == "导入 PPT 模板…").invoke()
+        _wait(app)
+        next(widget for widget in widgets if isinstance(widget, tk.Listbox)).selection_set(0)
+        next(button for button in widgets if isinstance(button, ttk.Button) and button["text"] == "采用所选模板").invoke()
+        app.generate()
+        _wait(app)
+        assert app.after.slides[0].background == (21, 99, 81)
+        app.choose_font()
+        window = next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+        widgets = list(descendants(window))
+        next(widget for widget in widgets if isinstance(widget, ttk.Combobox)).set("Microsoft YaHei")
+        next(button for button in widgets if isinstance(button, ttk.Button) and button["text"] == "应用字体").invoke()
+        _wait(app)
+        app.export_draft()
+        _wait(app)
+        assert inspect_deck(export).slides[0].shapes[0].font_families == ["Microsoft YaHei"]
+
+        app.save_draft()
+        _wait(app)
+        assert app.store.root.parent == directory and app.store.root != directory
+        assert original.database.read_bytes() == old_db
+        assert str(app.store.root) in app.status.get()
     finally:
         app.close()

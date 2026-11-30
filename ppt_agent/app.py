@@ -1,8 +1,8 @@
 """Tkinter workbench for planning, editing, and versioned PPTX export."""
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
-import shutil
 from tempfile import TemporaryDirectory
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
@@ -11,15 +11,16 @@ from uuid import uuid4
 from PIL import ImageTk
 
 from ppt_agent import workflow
-from ppt_agent.dialogs import ImageDialog, open_model_dialog, open_theme_dialog
+from ppt_agent.dialogs import ImageDialog, TemplateDialog, open_font_dialog, open_model_dialog, open_theme_dialog
 from ppt_agent.fonts import discover_font, family_name, select_index
 from ppt_agent.mcp_tools import ToolError, call_tools
 from ppt_agent.retrieval import rank_passages
 from ppt_agent.planner import ApiPlanner, ReplayPlanner
-from ppt_agent.pptx_io import _pending_output, inspect_deck
+from ppt_agent.pptx_io import inspect_deck
 from ppt_agent.qa import make_preview
 from ppt_agent.schemas import Brief, CheckReport, EditScope, ObjectRef
 from ppt_agent.sources import SOURCE_EXTENSIONS, load_sources, planning_context
+from ppt_agent.templates import TemplateLibrary
 from ppt_agent.themes import THEMES, recommend_theme
 from ppt_agent.versions import VersionStore
 
@@ -54,6 +55,13 @@ class Workbench:
         self.font_path = tk.StringVar(value=str(selected_font[0]) if selected_font else "")
         self.font_index = tk.StringVar(value=str(selected_font[1]) if selected_font else "0")
         self.online_planner = None
+        self.font_override = None
+        self.font_label = tk.StringVar(value="文稿字体…")
+        self.template_directory = Path(os.environ.get(
+            "PPT_AGENT_TEMPLATE_DIR", str(Path.home() / "Documents" / "PPT Agent Templates"),
+        ))
+        self.selected_template = None
+        self.template_label = tk.StringVar(value="内置风格")
         self.read_pictures = tk.BooleanVar(value=False)
         self.theme_choice = tk.StringVar(value="自动匹配")
         self.theme_keyword = tk.StringVar()
@@ -90,9 +98,7 @@ class Workbench:
         ttk.Button(toolbar, text="模型设置…", command=lambda: open_model_dialog(self)).pack(side="left")
         ttk.Button(toolbar, text="回放文件…", command=self.choose_replay).pack(side="left")
         ttk.Button(toolbar, text="Agent 能力", command=self.show_capabilities).pack(side="left", padx=4)
-        ttk.Button(toolbar, text="选择中文字体", command=self.choose_font).pack(side="left", padx=6)
-        ttk.Label(toolbar, text="字体索引").pack(side="left")
-        ttk.Entry(toolbar, textvariable=self.font_index, width=3).pack(side="left", padx=4)
+        ttk.Button(toolbar, textvariable=self.font_label, command=self.choose_font).pack(side="left", padx=6)
         ttk.Button(toolbar, text="选择材料", command=self.choose_materials).pack(side="left", padx=(12, 4))
         ttk.Label(toolbar, textvariable=self.materials, width=38).pack(side="left")
 
@@ -162,6 +168,10 @@ class Workbench:
         ttk.Button(options, text="风格…", command=lambda: open_theme_dialog(self)).pack(side="left")
         ttk.Button(options, text="配图…", command=self.open_images).pack(side="left", padx=4)
         ttk.Label(options, textvariable=self.theme_status).pack(side="left", padx=4)
+        templates = ttk.Frame(tab)
+        templates.pack(fill="x", pady=(0, 4))
+        ttk.Button(templates, text="本地模板库…", command=self.open_templates).pack(side="left")
+        ttk.Label(templates, textvariable=self.template_label, width=18).pack(side="left", padx=5)
         ttk.Button(tab, text="加载问卷演示材料", command=self.load_demo).pack(fill="x", pady=2)
         ttk.Checkbutton(tab, text="在线识别所选图片内容", variable=self.read_pictures).pack(anchor="w", pady=2)
         ttk.Button(tab, text="生成大纲", command=self.plan).pack(fill="x", pady=2)
@@ -169,7 +179,10 @@ class Workbench:
         self.outline_view.pack(fill="both", expand=True, pady=6)
         self.outline_view.bind("<Double-1>", self.jump_from_outline)
         ttk.Button(tab, text="确认大纲并生成候选 PPT", command=self.generate, style="Primary.TButton").pack(fill="x", pady=2)
-        ttk.Button(tab, text="确认候选并保存为项目", command=self.save_draft).pack(fill="x", pady=2)
+        save_actions = ttk.Frame(tab)
+        save_actions.pack(fill="x", pady=3)
+        ttk.Button(save_actions, text="保存为项目…", command=self.save_draft).pack(side="left", fill="x", expand=True)
+        ttk.Button(save_actions, text="直接导出 PPTX…", command=self.export_draft).pack(side="left", fill="x", expand=True, padx=(3, 0))
 
     def _build_project(self):
         tab = self.project_tab
@@ -238,16 +251,72 @@ class Workbench:
             self.replay_file.set(file)
 
     def choose_font(self):
-        file = filedialog.askopenfilename(filetypes=[("字体", "*.ttf *.otf *.ttc")])
-        if file:
-            try:
-                index = select_index(Path(file))
-            except ValueError as exc:
-                self._error(exc)
-                return
-            self.font_path.set(file)
+        open_font_dialog(self)
+
+    def _remember_font(self, family, choice, *, future):
+        if future:
+            self.font_override = family
+        self.font_label.set(f"字体：{family[:15]}" + ("…" if len(family) > 15 else ""))
+        if choice:
+            path, index = choice
+            self.font_path.set(str(path))
             self.font_index.set(str(index))
-            self.refresh_view()
+        else:
+            self.font_path.set("")
+            self.font_index.set("0")
+
+    def apply_font(self, family, choice, scope):
+        if self.busy:
+            return
+        if scope == "仅用于新生成" or (self.draft is None and self.store is None):
+            self._remember_font(family, choice, future=True)
+            self.status.set(f"新生成的 PPT 将使用 {family}")
+            return
+        if self.run_id:
+            self.status.set("请先确认或放弃当前改稿候选，再修改字体")
+            return
+        snapshot = self.after if self.draft else self.before
+        page = max(self.pages.current(), 0)
+        slide_id = snapshot.slides[page].slide_id if snapshot and scope == "当前页面" else None
+        font = {"font_path": choice[0], "font_index": choice[1]} if choice else {}
+        if self.draft:
+            original = self.draft
+            updated = Path(self.temp.name) / f"{uuid4().hex}.pptx"
+
+            def work():
+                workflow.change_draft_font(original, updated, family, slide_id=slide_id, **font)
+                return inspect_deck(updated)
+
+            def done(result):
+                self._remember_font(family, choice, future=scope == "整份文稿")
+                self.draft = updated
+                self._display(None, result, page)
+                self._text(self.report, f"已将 {family} 写入候选 PPTX。请查看换行后导出或保存为项目。")
+                self.status.set("字体已应用到候选 PPTX")
+        else:
+            store = self.store
+
+            def work():
+                return workflow.stage_project_font(store, family, slide_id=slide_id, **font)
+
+            def done(result):
+                self._remember_font(family, choice, future=False)
+                self.refresh_project()
+                self.pending.set(result[0])
+                self.restore_candidate()
+                self.status.set(f"字体已写入候选：{family}，确认后保存为版本")
+
+        self._submit("正在应用文稿字体…", work, done)
+
+    def open_templates(self):
+        if not self.busy:
+            TemplateDialog(self)
+
+    def set_template(self, directory, entry):
+        self.selected_template = (directory, entry) if entry is not None else None
+        self.template_label.set(entry.name[:16] if entry else "内置风格")
+        self.draft = None
+        self.status.set(f"已选用 {entry.name}，生成时将使用其母版和版式" if entry else "已切换到内置风格")
 
     def choose_materials(self):
         files = filedialog.askopenfilenames(filetypes=[
@@ -267,6 +336,7 @@ class Workbench:
         self.mode.set("离线回放")
         self.read_pictures.set(False)
         self.replay_file.set(str(FIXTURES / "agent_replay.json"))
+        self.set_template(None, None)
         self.brief_vars["topic"].set("课程数据整理工具调研")
         self.brief_vars["slide_count"].set("6")
         self._set_materials([FIXTURES / "notes.md", FIXTURES / "survey_v1.csv"])
@@ -390,6 +460,8 @@ class Workbench:
             planner = ReplayPlanner.load(Path(self.replay_file.get()))
         theme = self._theme(self.brief_vars["topic"].get())
         artwork = dict(self.illustrations)
+        selected_template = self.selected_template
+        font_override = self.font_override
         output = Path(self.temp.name) / f"{uuid4().hex}.pptx"
 
         def done(snapshot):
@@ -397,11 +469,17 @@ class Workbench:
             self._display(None, snapshot)
             verdict = ("已通过当前字体下的排版检查。" if font["font_path"] else
                        "未找到可用的本地字体，已完成结构检查。可翻页查看文字，或选择字体以显示图形预览。")
+            if selected_template:
+                verdict = f"已应用本地模板 {selected_template[1].name}。母版图形在 PowerPoint 中复核。 " + verdict
             self._text(self.report, verdict + f" 共 {len(snapshot.slides)} 页。用「上一页」「下一页」或「页面总览」浏览。")
             self.status.set("生成候选等待确认")
 
         def work():
-            workflow.generate_from_outline(planner, outline, sources, output, theme=theme, images=artwork, **font)
+            template = TemplateLibrary(selected_template[0]).read(selected_template[1]) if selected_template else None
+            workflow.generate_from_outline(
+                planner, outline, sources, output, theme=theme, images=artwork,
+                template=template, font_override=font_override, **font,
+            )
             return inspect_deck(output)
 
         self._submit("正在生成并检查 PPT…", work, done)
@@ -412,8 +490,11 @@ class Workbench:
         directory = filedialog.askdirectory(title="选择项目存放目录")
         if directory:
             draft = self.draft
+            def done(store):
+                self._opened(store)
+                self.status.set(f"新项目已保存到 {store.root}")
             self._submit("正在保存项目…",
-                         lambda: workflow.initialize(Path(directory), draft, generated=True), self._opened)
+                         lambda: workflow.save_new_project(Path(directory), draft, generated=True), done)
 
     def open_project(self):
         if self.busy:
@@ -428,7 +509,7 @@ class Workbench:
         file = filedialog.askopenfilename(filetypes=[("PowerPoint", "*.pptx")])
         if file and (path := filedialog.askdirectory(title="选择新项目存放目录")):
             self._submit("正在复制并检查文稿…",
-                         lambda: workflow.initialize(Path(path), Path(file), generated=False), self._opened)
+                         lambda: workflow.save_new_project(Path(path), Path(file), generated=False), self._opened)
 
     def _opened(self, store):
         self.store = store
@@ -644,23 +725,21 @@ class Workbench:
             store, version = self.store, None if undo else self.history.get()
             self._submit("正在切换版本…", lambda: store.checkout(version), lambda _: self.refresh_project())
 
+    def export_draft(self):
+        if not self.busy and self.draft:
+            self._export(self.draft)
+
     def export(self):
-        if self.busy or self.store is None:
-            return
+        if not self.busy and self.store is not None:
+            version, _ = self.store.active()
+            self._export(version.path)
+
+    def _export(self, source):
         name = filedialog.asksaveasfilename(defaultextension=".pptx", filetypes=[("PowerPoint", "*.pptx")])
-        if not name:
-            return
-        output = Path(name)
-        version, _ = self.store.active()
-        if output.resolve().is_relative_to(self.store.root) or output.suffix.lower() != ".pptx":
-            self._error(ValueError("请选择项目目录外的 .pptx 文件"))
-            return
-
-        def work():
-            with _pending_output(output) as candidate:
-                shutil.copyfile(version.path, candidate)
-
-        self._submit("正在导出…", work, lambda _: self.status.set(f"已导出 {output.name}"))
+        if name:
+            store = self.store
+            self._submit("正在导出…", lambda: workflow.export_pptx(source, Path(name), store=store),
+                         lambda path: self.status.set(f"已导出 {path}"))
 
     def close(self):
         if self.busy:

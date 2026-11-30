@@ -12,6 +12,7 @@ from ppt_agent import workflow
 from ppt_agent.media import IMAGE_EXTENSIONS, Illustration, SearchImage, fetch_illustration, normalize_image
 from ppt_agent.mcp_tools import call_tools
 from ppt_agent.planner import ApiPlanner, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL, ReplayPlanner
+from ppt_agent.templates import TemplateLibrary
 from ppt_agent.themes import THEMES
 
 
@@ -221,3 +222,185 @@ class ImageDialog:
     def remove(self):
         self.app.set_illustration(self.page, None)
         self.show(None)
+
+
+def open_font_dialog(app):
+    from tkinter import font as tkfont
+    from ppt_agent.fonts import family_name, locate_family, select_index
+
+    if app.busy:
+        return
+    window = tk.Toplevel(app.root)
+    window.title("选择文稿字体")
+    window.transient(app.root)
+    frame = ttk.Frame(window, padding=16)
+    frame.pack(fill="both", expand=True)
+    installed = sorted(set(tkfont.families(app.root)), key=str.casefold)
+    if app.font_override and app.font_override not in installed:
+        installed.insert(0, app.font_override)
+    displayed = app.font_override or ""
+    try:
+        detected = app._font()
+        if detected["font_path"] and not displayed:
+            displayed = family_name(detected["font_path"], detected["font_index"])
+    except (OSError, ValueError):
+        pass
+    selected = tk.StringVar(value=displayed)
+    local = {}
+    ttk.Label(frame, text="从本机字体列表选择，也可以输入字体名称").pack(anchor="w")
+    combo = ttk.Combobox(frame, textvariable=selected, values=installed, width=42)
+    combo.pack(fill="x", pady=(5, 10))
+    ttk.Label(frame, text="示例：标题正文  中文字体  PPT Agent 123").pack(anchor="w", pady=3)
+    sample = ttk.Label(frame, text="标题正文  中文字体  PPT Agent 123")
+    sample.pack(fill="x", pady=6)
+    combo.bind("<<ComboboxSelected>>", lambda _: sample.configure(font=(selected.get(), 15)))
+    mode = tk.StringVar(value="整份文稿")
+
+    def browse():
+        path = filedialog.askopenfilename(parent=window, filetypes=[("字体文件", "*.ttf *.otf *.ttc *.otc")])
+        if path:
+            try:
+                font_path = Path(path)
+                index = select_index(font_path)
+                name = family_name(font_path, index)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("字体文件", str(exc), parent=window)
+                return
+            local[name] = (font_path, index)
+            selected.set(name)
+            sample.configure(font=(name, 15))
+
+    choices = ttk.Frame(frame)
+    choices.pack(fill="x", pady=6)
+    ttk.Button(choices, text="从字体文件选择…", command=browse).pack(side="left")
+    if app.draft or app.store:
+        ttk.Combobox(choices, textvariable=mode, values=("整份文稿", "当前页面", "仅用于新生成"),
+                     state="readonly", width=13).pack(side="right")
+
+    def apply():
+        family = selected.get().strip()
+        if not family:
+            messagebox.showinfo("字体", "请先选择字体", parent=window)
+            return
+        try:
+            font_file = local.get(family) or locate_family(family)
+        except (OSError, ValueError):
+            font_file = None
+        window.destroy()
+        app.apply_font(family, font_file, mode.get())
+
+    ttk.Button(frame, text="应用字体", style="Primary.TButton", command=apply).pack(anchor="e", pady=(6, 0))
+
+
+class TemplateDialog:
+    def __init__(self, app):
+        self.app = app
+        self.entries = []
+        self.window = window = tk.Toplevel(app.root)
+        window.title("本地 PPT 模板库")
+        window.transient(app.root)
+        frame = ttk.Frame(window, padding=14)
+        frame.pack(fill="both", expand=True)
+        self.location = tk.StringVar(value=str(app.template_directory))
+        ttk.Label(frame, textvariable=self.location, wraplength=570).pack(anchor="w")
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=7)
+        ttk.Button(actions, text="选择模板工作区…", command=self.change_directory).pack(side="left")
+        ttk.Button(actions, text="导入 PPT 模板…", command=self.import_files).pack(side="left", padx=4)
+        self.tags = tk.StringVar()
+        ttk.Entry(actions, textvariable=self.tags, width=24).pack(side="left", padx=4)
+        ttk.Label(actions, text="可选导入标签").pack(side="left")
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=5)
+        self.query = tk.StringVar(value=app.brief_vars["topic"].get().strip())
+        ttk.Entry(row, textvariable=self.query, width=34).pack(side="left")
+        self.online = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row, text="用在线模型优化排序", variable=self.online).pack(side="left", padx=6)
+        ttk.Button(row, text="搜索", command=self.search).pack(side="right")
+        self.matches = tk.Listbox(frame, height=8, width=76, exportselection=False)
+        self.matches.pack(fill="both", expand=True)
+        self.matches.bind("<Double-1>", lambda _: self.adopt())
+        self.note = tk.StringVar(value="在线排序会发送关键词、大纲标题和候选模板的名称、标签与版式。")
+        ttk.Label(frame, textvariable=self.note, wraplength=590).pack(anchor="w", pady=7)
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="改用内置风格", command=self.use_builtin).pack(side="left")
+        ttk.Button(buttons, text="采用所选模板", style="Primary.TButton", command=self.adopt).pack(side="right")
+        self.search()
+
+    def change_directory(self):
+        if self.app.busy:
+            return
+        path = filedialog.askdirectory(parent=self.window, title="选择本地 PPT 模板工作区")
+        if path:
+            self.app.template_directory = Path(path)
+            self.location.set(path)
+            self.search()
+
+    def _show(self, results, note):
+        if not self.window.winfo_exists():
+            return
+        self.entries = results
+        self.matches.delete(0, "end")
+        for entry in results:
+            self.matches.insert("end", f"{entry.name}  ·  {entry.master_count} 个母版 · {len(entry.layouts)} 种版式")
+        default = f"找到 {len(results)} 套模板，选择一套用于候选 PPT" if results else "先导入 .pptx 或 .potx 文件"
+        self.note.set(note or default)
+
+    def import_files(self):
+        if self.app.busy:
+            return
+        names = filedialog.askopenfilenames(parent=self.window, filetypes=[("PowerPoint 模板", "*.pptx *.potx")])
+        if not names:
+            return
+        root, keywords = self.app.template_directory, self.tags.get().strip()
+
+        def work():
+            library = TemplateLibrary(root)
+            valid, errors = 0, []
+            for value in names:
+                try:
+                    library.import_file(Path(value), keywords)
+                    valid += 1
+                except (OSError, ValueError) as exc:
+                    errors.append(f"{Path(value).name}：{exc}")
+            note = f"已登记 {valid} 个文件。"
+            if errors:
+                note += f" {len(errors)} 个导入失败：{errors[0]}"
+            return library.search(""), note
+
+        self.app._submit("正在整理本地模板库…", work, lambda result: self._show(*result))
+
+    def search(self):
+        if self.app.busy:
+            return
+        root, query = self.app.template_directory, self.query.get().strip()
+        planner = None
+        if self.online.get():
+            try:
+                planner = self.app._planner()
+                if not isinstance(planner, ApiPlanner):
+                    raise ValueError("请先在「模型设置…」启用在线模型")
+            except ValueError as exc:
+                self.note.set(str(exc))
+                return
+        outline = self.app.outline[0] if self.app.outline else None
+        context = "、".join(slide.title for slide in outline.slides) if outline else ""
+
+        def work():
+            errors = []
+            entries = TemplateLibrary(root).search(query, planner=planner, context=context, online_failure=errors.append)
+            return entries, ("在线排序暂时不可用，已显示本地排序。" if errors else "")
+
+        self.app._submit("正在搜索本地模板…", work, lambda result: self._show(*result))
+
+    def adopt(self):
+        found = self.matches.curselection()
+        if not self.app.busy and found:
+            self.app.set_template(self.app.template_directory, self.entries[found[0]])
+            self.window.destroy()
+
+    def use_builtin(self):
+        if not self.app.busy:
+            self.app.set_template(None, None)
+            self.window.destroy()

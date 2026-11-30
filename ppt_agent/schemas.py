@@ -82,6 +82,7 @@ class ShapeSnapshot(Contract):
     bounds_emu: tuple[int, int, int, int]
     text: str | None = None
     font_name: str | None = None
+    font_families: list[str] = Field(default_factory=list)
     font_size_pt: float | None = None
     color: RGB | None = None
     image_sha256: str | None = None
@@ -103,7 +104,7 @@ class DeckSnapshot(Contract):
 
 
 SHA256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
-EditField = Literal["text", "left", "top", "width", "height", "chart_series"]
+EditField = Literal["text", "font_families", "left", "top", "width", "height", "chart_series"]
 Bounds = tuple[int, int, int, int]
 GEOMETRY_FIELDS = ("left", "top", "width", "height")
 
@@ -164,7 +165,14 @@ class UpdateChart(Contract):
     binding: ChartBinding
 
 
-EditOperation = Annotated[ReplaceText | MoveResize | UpdateChart, Field(discriminator="op")]
+class SetFont(Contract):
+    op: Literal["set_font"]
+    target: ObjectRef
+    expected_families: list[str]
+    family: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=127)]
+
+
+EditOperation = Annotated[ReplaceText | MoveResize | UpdateChart | SetFont, Field(discriminator="op")]
 
 
 class Patch(Contract):
@@ -177,8 +185,8 @@ class Patch(Contract):
 class Change(Contract):
     target: ObjectRef
     field: EditField
-    before: str | int | ChartSeries
-    after: str | int | ChartSeries
+    before: str | int | ChartSeries | list[str]
+    after: str | int | ChartSeries | list[str]
 
 
 class CheckReport(Contract):
@@ -236,3 +244,8 @@ class ImageObservation(Contract):
 
 class ImageObservations(Contract):
     observations: list[ImageObservation] = Field(min_length=1, max_length=6)
+
+
+
+class TemplateRanking(Contract):
+    ids: list[Text] = Field(min_length=1, max_length=12)

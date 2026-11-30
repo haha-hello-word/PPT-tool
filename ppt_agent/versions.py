@@ -25,6 +25,10 @@ def digest(path: Path) -> str:
         return file_digest(stream, "sha256").hexdigest()
 
 
+class ExistingProjectError(ValueError):
+    pass
+
+
 class VersionStore:
     def __init__(self, root: Path):
         self.root = root.resolve()
@@ -36,8 +40,11 @@ class VersionStore:
     def initialize(cls, root: Path, source: Path, *, generated: bool) -> "VersionStore":
         root.mkdir(parents=True, exist_ok=True)
         database = root / "project.sqlite3"
-        with database.open("xb"):
-            pass
+        try:
+            with database.open("xb"):
+                pass
+        except FileExistsError as exc:
+            raise ExistingProjectError(f"该目录已经有一个项目：{root}。请选择新目录或打开已有项目。") from exc
         try:
             versions = root / "versions"
             candidates = root / "candidates"

@@ -66,3 +66,46 @@ def family_name(path: Path, index: int) -> str:
     # Pillow on Windows may be unable to open a non-ASCII filename directly.
     with path.open("rb") as source:
         return ImageFont.truetype(source, 20, index=index).getname()[0]
+
+
+def locate_family(family: str) -> tuple[Path, int] | None:
+    """Resolve a system font when its file is available to the preview renderer."""
+    import shutil
+    import subprocess
+    import sys
+
+    name = family.casefold()
+    if sys.platform == "win32":
+        import winreg
+
+        system = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+        user = Path(os.environ.get("LOCALAPPDATA", ".")) / "Microsoft" / "Windows" / "Fonts"
+        registry = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
+        for hive, folder in ((winreg.HKEY_CURRENT_USER, user), (winreg.HKEY_LOCAL_MACHINE, system)):
+            try:
+                with winreg.OpenKey(hive, registry) as key:
+                    for i in range(winreg.QueryInfoKey(key)[1]):
+                        label, filename, _ = winreg.EnumValue(key, i)
+                        if name not in label.casefold() or not isinstance(filename, str):
+                            continue
+                        path = folder / filename
+                        for actual, index in font_options(path):
+                            if actual.casefold() == name:
+                                return path, index
+            except OSError:
+                continue
+
+    if shutil.which("fc-match"):
+        matched = subprocess.run(
+            ["fc-match", "-f", "%{file}\t%{index}\t%{family}", "--", family],
+            check=False, capture_output=True, text=True,
+        ).stdout.split("\t")
+        if len(matched) == 3:
+            path, index, families = matched
+            if name in {item.strip().casefold() for item in families.split(",")} and Path(path).is_file():
+                return Path(path), int(index)
+    known = discover_font()
+    if known:
+        path, _ = known
+        return next(((path, index) for actual, index in font_options(path) if actual.casefold() == name), None)
+    return None

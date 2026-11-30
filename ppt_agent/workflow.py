@@ -3,7 +3,8 @@
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import shutil
+from tempfile import TemporaryDirectory, mkdtemp
 
 from PIL import Image
 
@@ -16,9 +17,11 @@ from ppt_agent.themes import ThemeName
 from ppt_agent.editing import apply_patch
 from ppt_agent.pptx_io import _pending_output, build_deck, inspect_deck
 from ppt_agent.qa import LayoutError, check_generation
-from ppt_agent.schemas import Brief, CheckReport, DeckRepair, DeckSpec, EditScope, Outline, Patch, PatchProposal, VisualQuery
+from ppt_agent.schemas import (
+    Brief, CheckReport, DeckRepair, DeckSpec, EditScope, ObjectRef, Outline, Patch, PatchProposal, SetFont, VisualQuery,
+)
 from ppt_agent.sources import SourceIndex, planning_context, read_series
-from ppt_agent.versions import VersionStore
+from ppt_agent.versions import ExistingProjectError, VersionStore, digest
 
 
 def initialize(project: Path, source: Path, *, generated: bool) -> VersionStore:
@@ -62,6 +65,7 @@ def generate_from_outline(
     planner: Planner, outline: Outline, sources: SourceIndex, output: Path, *,
     font_path: Path | None, font_index: int = 0,
     theme: ThemeName | None = None, images: dict[int, Illustration] | None = None,
+    template: bytes | None = None, font_override: str | None = None,
 ) -> DeckSpec:
     if output.suffix.lower() != ".pptx":
         raise ValueError("输出文件必须使用 .pptx 扩展名")
@@ -78,10 +82,12 @@ def generate_from_outline(
         raise PlanningError("生成结果改变了已确认大纲的页数、顺序或标题")
     if theme is not None:
         spec.theme = theme
-    selected_font = family_name(font_path, font_index) if font_path is not None else FONT_NAME
+    selected_font = font_override
+    if selected_font is None and template is None:
+        selected_font = family_name(font_path, font_index) if font_path is not None else FONT_NAME
     with _pending_output(output) as candidate:
         for attempt in range(3):
-            build_deck(spec, sources, candidate, images=images, font_name=selected_font)
+            build_deck(spec, sources, candidate, images=images, font_name=selected_font, template=template)
             snapshot = inspect_deck(candidate)
             try:
                 if len(snapshot.slides) != len(outline.slides):
@@ -213,3 +219,51 @@ def describe_material_images(planner: Planner, sources: SourceIndex) -> SourceIn
         if name in by_name else source
         for name, source in sources.items()
     }
+
+
+
+def save_new_project(directory: Path, source: Path, *, generated: bool) -> VersionStore:
+    """Keep a previously saved project intact when its directory is selected again."""
+    try:
+        return initialize(directory, source, generated=generated)
+    except ExistingProjectError:
+        child = Path(mkdtemp(prefix="PPT项目-", dir=directory))
+        return initialize(child, source, generated=generated)
+
+
+def export_pptx(source: Path, output: Path, *, store: VersionStore | None = None) -> Path:
+    destination = output.resolve()
+    if destination.suffix.lower() != ".pptx" or destination == source.resolve():
+        raise ValueError("请选择一个不同的 .pptx 文件名")
+    if store is not None and any(destination.is_relative_to(store.root / name) for name in ("versions", "candidates")):
+        raise ValueError("请选择项目历史目录之外的位置，以保留已保存版本")
+    with _pending_output(destination) as temporary:
+        shutil.copyfile(source, temporary)
+    return destination
+
+
+def font_patch(source: Path, base_version: str, base_hash: str, family: str, *, slide_id=None) -> Patch:
+    snapshot = inspect_deck(source)
+    operations = [
+        SetFont(op="set_font", target=ObjectRef(slide_id=page.slide_id, shape_id=shape.shape_id),
+                expected_families=shape.font_families, family=family)
+        for page in snapshot.slides
+        if slide_id is None or page.slide_id == slide_id
+        for shape in page.shapes
+        if shape.text and shape.font_families and shape.font_families != [family]
+    ]
+    if not operations:
+        raise ValueError("所选范围没有可更改字体的文字框，或已使用这个字体")
+    return Patch(base_version_id=base_version, base_sha256=base_hash, operations=operations,
+                 allowed=[EditScope(target=op.target, fields={"font_families"}) for op in operations])
+
+
+def change_draft_font(source: Path, output: Path, family: str, *, slide_id=None, **font) -> CheckReport:
+    patch = font_patch(source, "unsaved", digest(source), family, slide_id=slide_id)
+    return apply_patch(source, patch, {}, output, generated=True, **font)
+
+
+def stage_project_font(store: VersionStore, family: str, *, slide_id=None, **font) -> tuple[str, CheckReport]:
+    active, _ = store.active()
+    patch = font_patch(active.path, active.version_id, active.sha256, family, slide_id=slide_id)
+    return start_edit(store, patch, {}, **font)

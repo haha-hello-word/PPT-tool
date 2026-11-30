@@ -14,10 +14,10 @@ from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.oxml import parse_xml
 from pptx.oxml.ns import qn
 
-from ppt_agent.pptx_io import _inspect_shape, _pending_output, inspect_deck
+from ppt_agent.pptx_io import _inspect_shape, _pending_output, inspect_deck, set_run_family
 from ppt_agent.qa import check_edit
 from ppt_agent.schemas import (
-    Change, ChartSeries, CheckReport, MoveResize, Patch, ReplaceText, UpdateChart,
+    Change, ChartSeries, CheckReport, MoveResize, Patch, ReplaceText, SetFont, UpdateChart,
 )
 from ppt_agent.sources import SourceIndex, read_series
 
@@ -48,16 +48,33 @@ def _replace(slide, shape, operation: ReplaceText, generated: bool):
 def _verify_external_slide(original: bytes, candidate: bytes, approved) -> None:
     before = parse_xml(original)
     after = parse_xml(candidate)
-    for path, replacement in approved:
+    for path, replacement, font_change in approved:
         original_node = before.find(path)
         candidate_node = after.find(path)
-        if original_node is None or candidate_node is None or candidate_node.text != replacement:
-            raise ValueError("外部文稿的目标文字节点与预期不一致")
-        original_node.text = replacement
+        if original_node is None or candidate_node is None:
+            raise ValueError("外部文稿的目标节点与预期不一致")
+        if font_change:
+            set_run_family(original_node, replacement)
+        else:
+            original_node.text = replacement
     if etree.tostring(before, method="c14n", with_comments=True) != etree.tostring(
         after, method="c14n", with_comments=True
     ):
         raise ValueError("外部文稿的目标页包含额外的 XML 差异")
+
+
+def _set_font(slide, shape, operation: SetFont):
+    current = _inspect_shape(shape)
+    if current.kind != "text" or current.font_families != operation.expected_families or not current.text:
+        raise ValueError("无法匹配要更改字体的文字对象")
+    paths = []
+    for paragraph in shape.text_frame.paragraphs:
+        for run in paragraph.runs:
+            paths.append(slide.element.getroottree().getelementpath(run._r))
+            set_run_family(run._r, operation.family)
+    return Change(
+        target=operation.target, field="font_families", before=current.font_families, after=[operation.family],
+    ), paths
 
 
 def _move(shape, operation: MoveResize) -> list[Change]:
@@ -133,6 +150,8 @@ def _authorized(patch: Patch) -> None:
     for operation in patch.operations:
         if isinstance(operation, ReplaceText):
             fields = ["text"]
+        elif isinstance(operation, SetFont):
+            fields = ["font_families"]
         elif isinstance(operation, MoveResize):
             fields = operation.changes()
         else:
@@ -169,15 +188,24 @@ def apply_patch(
         if operation.target.key not in targets:
             raise ValueError(f"找不到目标对象：{operation.target.key}")
         slide, shape = targets[operation.target.key]
-        if not generated and not isinstance(operation, ReplaceText):
-            raise ValueError("外部文稿目前只支持普通文本框的单格式替换")
+        if not generated and not isinstance(operation, (ReplaceText, SetFont)):
+            raise ValueError("外部文稿目前支持普通文本框的单格式替换和文字框字体调整")
         if isinstance(operation, ReplaceText):
             change, node_path, replacement = _replace(slide, shape, operation, generated)
             changes.append(change)
             part_name = str(slide.part.partname).lstrip("/")
             parts[part_name] = slide.part
             if not generated:
-                external_text_edits.setdefault(part_name, []).append((node_path, replacement))
+                external_text_edits.setdefault(part_name, []).append((node_path, replacement, False))
+        elif isinstance(operation, SetFont):
+            change, paths = _set_font(slide, shape, operation)
+            changes.append(change)
+            part_name = str(slide.part.partname).lstrip("/")
+            parts[part_name] = slide.part
+            if not generated:
+                external_text_edits.setdefault(part_name, []).extend(
+                    (path, operation.family, True) for path in paths
+                )
         elif isinstance(operation, MoveResize):
             changes.extend(_move(shape, operation))
             parts[str(slide.part.partname).lstrip("/")] = slide.part
