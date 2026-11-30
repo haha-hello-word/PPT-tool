@@ -8,20 +8,22 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 from uuid import uuid4
 
-from PIL import ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 from ppt_agent import workflow
-from ppt_agent.dialogs import ImageDialog, TemplateDialog, open_font_dialog, open_model_dialog, open_theme_dialog
+from ppt_agent.dialogs import (
+    ImageDialog, TemplateDialog, open_chart_data_dialog, open_font_dialog, open_model_dialog, open_theme_dialog,
+)
 from ppt_agent.fonts import discover_font, family_name, select_index
-from ppt_agent.local_edits import PictureScale, explicit_edit
+from ppt_agent.local_edits import ObjectScale, explicit_edit
 from ppt_agent.local_planner import LocalPlanner
 from ppt_agent.mcp_tools import ToolError, call_tools
 from ppt_agent.retrieval import rank_passages
 from ppt_agent.planner import ApiPlanner, ReplayPlanner
 from ppt_agent.pptx_io import inspect_deck
-from ppt_agent.qa import make_preview
-from ppt_agent.schemas import Brief, CheckReport, EditScope, GEOMETRY_FIELDS, ObjectRef, Outline
-from ppt_agent.sources import SOURCE_FILETYPES, load_sources, planning_context
+from ppt_agent.qa import highlight_selection, make_preview
+from ppt_agent.schemas import Brief, ChartBinding, CheckReport, EditScope, GEOMETRY_FIELDS, ObjectRef, Outline
+from ppt_agent.sources import SOURCE_FILETYPES, csv_columns, load_sources, planning_context
 from ppt_agent.templates import TemplateLibrary
 from ppt_agent.themes import THEMES, recommend_theme
 from ppt_agent.versions import VersionStore
@@ -36,12 +38,13 @@ EXTERNAL = "外部文稿"
 OFFLINE = "离线回放"
 LOCAL = "本地生成"
 ONLINE = "在线模型"
+OBJECT_LABELS = {"text": ("▤", "文字"), "picture": ("▣", "图片"), "chart": ("▥", "图表"), "other": ("◇", "图形")}
 
 
 class Workbench:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("PPT Agent 0.7")
+        root.title("PPT Agent 0.8")
         root.geometry("1350x800")
         root.minsize(980, 680)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -54,6 +57,8 @@ class Workbench:
         self.draft: Path | None = None
         self.outline = None
         self.run_id: str | None = None
+        self.can_undo = False
+        self.document_generated = True
         self.before = self.after = None
         self.images = []
 
@@ -102,6 +107,29 @@ class Workbench:
         style.map("Primary.TButton", background=[("active", "#174674")])
         style.configure("TButton", padding=(6, 4))
         style.configure("ApiNotice.TLabel", background="#e3f5ea", foreground="#155838", padding=(10, 6))
+        self._configure_checkmarks(style)
+
+    def _configure_checkmarks(self, style):
+        if "Agent.checkmark" in style.element_names():
+            return
+        images = []
+        for checked, disabled in ((False, False), (True, False), (False, True), (True, True)):
+            image = Image.new("RGBA", (18, 18))
+            painter = ImageDraw.Draw(image)
+            blue = "#8191a3" if disabled else "#1467b3"
+            painter.rounded_rectangle((1, 1, 16, 16), radius=3, fill=blue if checked else "#ffffff", outline=blue)
+            if checked:
+                painter.line([(4, 9), (7, 12), (13, 5)], fill="white", width=2)
+            images.append(ImageTk.PhotoImage(image, master=self.root))
+        # Keep the Tcl images alive for the shared theme in this Tk application.
+        self.root._root()._agent_checkmark_images = images
+        empty, checked, disabled_empty, disabled_checked = images
+        style.element_create("Agent.checkmark", "image", empty, ("disabled", "selected", disabled_checked),
+                             ("disabled", disabled_empty), ("selected", checked))
+        style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+            ("Agent.checkmark", {"side": "left"}),
+            ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [("Checkbutton.label", {"sticky": "nswe"})]}),
+        ]})])
 
     def _build(self):
         toolbar = ttk.Frame(self.root, padding=10)
@@ -227,29 +255,44 @@ class Workbench:
         ttk.Label(tab, text="允许修改的当前页对象（可多选）").pack(anchor="w")
         self.objects = tk.Listbox(tab, height=5, width=32, selectmode="extended", exportselection=False)
         self.objects.pack(fill="x", pady=3)
-        ttk.Checkbutton(tab, text="允许所选对象移动或缩放", variable=self.geometry_allowed).pack(anchor="w")
+        self.objects.bind("<<ListboxSelect>>", lambda _: self._selection_changed())
+        edit_options = ttk.Frame(tab)
+        edit_options.pack(fill="x", pady=(0, 4))
+        self.geometry_check = ttk.Checkbutton(edit_options, text="允许所选对象移动或缩放", variable=self.geometry_allowed)
+        self.geometry_check.pack(side="left")
+        self.chart_data_button = ttk.Button(edit_options, text="更新图表数据…", command=self.choose_chart_data)
+        self.chart_data_button.pack(side="right")
         ttk.Label(tab, text="改稿指令").pack(anchor="w")
         self.edit_text = tk.Text(tab, width=30, height=3, wrap="word")
         self.edit_text.pack(fill="x", pady=(2, 5))
-        ttk.Label(tab, text="例如：将图片放大 20%",
+        ttk.Label(tab, text="例如：将图表缩小到 50%，或将图片放大 20%",
                   wraplength=300).pack(anchor="w", pady=(0, 5))
         self.edit_button = ttk.Button(tab, text="生成改稿候选", command=self.edit, style="Primary.TButton")
         self.edit_button.pack(fill="x")
-        self.pending = ttk.Combobox(tab, state="readonly", width=23)
-        self.pending.pack(fill="x", pady=(8, 2))
+        pending_row = ttk.Frame(tab)
+        pending_row.pack(fill="x", pady=(8, 2))
+        ttk.Label(pending_row, text="待确认候选").pack(side="left", padx=(0, 6))
+        self.pending = ttk.Combobox(pending_row, state="readonly", width=20)
+        self.pending.pack(side="left", fill="x", expand=True)
         self.pending.bind("<<ComboboxSelected>>", lambda _: self.restore_candidate())
         choices = ttk.Frame(tab)
         choices.pack(fill="x")
-        ttk.Button(choices, text="确认候选", command=self.confirm).pack(side="left")
-        ttk.Button(choices, text="放弃候选", command=self.discard).pack(side="left", padx=4)
+        self.confirm_button = ttk.Button(choices, text="确认候选", command=self.confirm)
+        self.confirm_button.pack(side="left")
+        self.discard_button = ttk.Button(choices, text="放弃候选", command=self.discard)
+        self.discard_button.pack(side="left", padx=4)
         ttk.Separator(tab).pack(fill="x", pady=7)
-        ttk.Label(tab, text="历史版本").pack(anchor="w")
-        self.history = ttk.Combobox(tab, state="readonly", width=23)
-        self.history.pack(fill="x", pady=3)
+        history_row = ttk.Frame(tab)
+        history_row.pack(fill="x", pady=3)
+        ttk.Label(history_row, text="历史版本").pack(side="left", padx=(0, 6))
+        self.history = ttk.Combobox(history_row, state="readonly", width=20)
+        self.history.pack(side="left", fill="x", expand=True)
         version_actions = ttk.Frame(tab)
         version_actions.pack(fill="x")
-        ttk.Button(version_actions, text="切换版本", command=self.checkout).pack(side="left")
-        ttk.Button(version_actions, text="撤销", command=lambda: self.checkout(undo=True)).pack(side="left", padx=4)
+        self.switch_button = ttk.Button(version_actions, text="切换版本", command=self.checkout)
+        self.switch_button.pack(side="left")
+        self.undo_button = ttk.Button(version_actions, text="撤销", command=lambda: self.checkout(undo=True))
+        self.undo_button.pack(side="left", padx=4)
         ttk.Button(tab, text="导出当前 PPTX", command=self.export).pack(fill="x", pady=6)
 
     def _text(self, widget, text):
@@ -341,6 +384,8 @@ class Workbench:
         else:
             self.api_banner.pack_forget()
         ready = not self.busy and (not self.is_online or self.online_ready)
+        selected = self._selected_shapes()
+        can_edit = not self.busy and self.run_id is None and (self.store is not None or self.draft is not None)
         for widget, enabled in (
             (self.mode_picker, not self.busy), (self.model_settings, not self.busy),
             (self.clear_model_button, not self.busy and self.online_ready),
@@ -348,8 +393,16 @@ class Workbench:
             (self.example_button, not self.busy),
             (self.vision_button, not self.busy and self.online_ready), (self.plan_button, ready),
             (self.generate_button, ready and self.outline is not None),
-            (self.edit_button, not self.busy and (self.store is not None or self.draft is not None)),
-            (self.apply_template_button, not self.busy and not self.run_id and (self.store is not None or self.draft is not None)),
+            (self.edit_button, can_edit), (self.apply_template_button, can_edit),
+            (self.chart_data_button, can_edit and len(selected) == 1 and selected[0].chart_series is not None),
+            (self.geometry_check, can_edit and any(shape.kind in {"picture", "chart"} or
+                                                   (self.document_generated and shape.text) for shape in selected)),
+            (self.pending, not self.busy and bool(self.pending["values"])),
+            (self.history, not self.busy and bool(self.history["values"])),
+            (self.confirm_button, not self.busy and self.run_id is not None),
+            (self.discard_button, not self.busy and self.run_id is not None),
+            (self.switch_button, not self.busy and self.run_id is None and len(self.history["values"]) > 1),
+            (self.undo_button, not self.busy and self.run_id is None and self.can_undo),
         ):
             widget.state(["!disabled" if enabled else "disabled"])
 
@@ -680,6 +733,8 @@ class Workbench:
 
         def done(snapshot):
             self.store, self.run_id = None, None
+            self.can_undo = False
+            self.document_generated = True
             self.pending["values"] = ()
             self.history["values"] = ()
             self.pending.set("")
@@ -740,8 +795,10 @@ class Workbench:
         self.tabs.select(self.project_tab)
         self.refresh_project()
 
-    def refresh_project(self, page=None):
+    def refresh_project(self, page=None, selected_ids=()):
         version, generated = self.store.active()
+        self.can_undo = version.parent_id is not None
+        self.document_generated = generated
         if self.session_project:
             self.draft = version.path
             self.project_label.set("未保存草稿 · 版本保存在本次会话")
@@ -754,25 +811,40 @@ class Workbench:
         self.history["values"] = [v["id"] for v in reversed(state["versions"])]
         self.history.set(version.version_id)
         self.run_id = None
-        self._display(inspect_deck(version.path), None, max(0, page) if page is not None else 0)
+        self._display(inspect_deck(version.path), None, max(0, page) if page is not None else 0, selected_ids)
         self._text(self.report, "")
         self.status.set("项目已打开，可选择页面和对象")
 
-    def _display(self, before, after, page=0):
+    def _display(self, before, after, page=0, selected_ids=()):
         self.before, self.after = before, after
         original, candidate = self.preview_holders
         if before is None:
             original.grid_remove()
+            candidate.configure(text="当前草稿")
             candidate.grid_configure(column=0, columnspan=2)
         else:
             original.grid()
+            candidate.configure(text="候选版本")
             candidate.grid_configure(column=1, columnspan=1)
         size = len((before or after).slides)
         self.pages["values"] = list(range(1, size + 1))
         self.pages.current(min(max(0, page), size - 1))
-        self.refresh_view()
+        self.refresh_view(selected_ids)
 
-    def refresh_view(self):
+    def _page_shapes(self):
+        index = self.pages.current()
+        editable = self.before or (self.after if self.draft else None)
+        return editable.slides[index].shapes if editable and 0 <= index < len(editable.slides) else []
+
+    def _selected_shapes(self):
+        shapes = self._page_shapes()
+        return [shapes[index] for index in self.objects.curselection() if index < len(shapes)]
+
+    def _selection_changed(self):
+        self._sync_controls()
+        self.draw_previews()
+
+    def refresh_view(self, selected_ids=()):
         index = self.pages.current()
         if index < 0:
             return
@@ -782,23 +854,27 @@ class Workbench:
         self.next_page.state(["!disabled" if index < total - 1 else "disabled"])
         self.overview.state(["!disabled"])
         self.objects.delete(0, "end")
-        editable = self.before or (self.after if self.draft else None)
-        if editable is not None:
-            shapes = editable.slides[index].shapes
-            for shape in shapes:
-                name = (shape.text or shape.name).split("\n")[0]
-                kind = {"text": "文字", "picture": "图片", "chart": "图表", "other": "图形"}[shape.kind]
-                self.objects.insert("end", f"{shape.shape_id} · {kind} · {name}")
-            photos = sum(shape.kind == "picture" for shape in shapes)
-            self.object_hint.set(f"当前页有 {photos} 张可选图片。" if photos else
-                                 "当前页没有独立图片。可切换到含图片的页面；柱状图属于图表。")
-        self.draw_previews()
+        if not selected_ids:
+            self.geometry_allowed.set(False)
+        shapes = self._page_shapes()
+        for position, shape in enumerate(shapes):
+            name = (shape.text or shape.name).split("\n")[0]
+            icon, label = OBJECT_LABELS["other" if shape.kind == "text" and not shape.text else shape.kind]
+            self.objects.insert("end", f"{icon} {shape.shape_id} · {label} · {name}")
+            if shape.shape_id in selected_ids:
+                self.objects.selection_set(position)
+        photos = sum(shape.kind == "picture" for shape in shapes)
+        charts = sum(shape.kind == "chart" for shape in shapes)
+        self.object_hint.set(f"当前页有 {photos} 张图片、{charts} 个图表。" if photos else
+                             f"当前页没有独立图片，有 {charts} 个图表。")
+        self._selection_changed()
 
     def draw_previews(self):
         index = self.pages.current()
         if index < 0:
             return
         self.images = []
+        selected_ids = {item.shape_id for item in self._selected_shapes()}
         try:
             settings = self._font()
         except (OSError, ValueError):
@@ -812,7 +888,8 @@ class Workbench:
                 preview, _ = make_preview(snapshot, page.slide_id, **settings)
                 width = label.winfo_width()
                 preview.thumbnail((max(1, width - 8) if width > 1 else 360, 236))
-                image = ImageTk.PhotoImage(preview)
+                highlight_selection(preview, snapshot, page.slide_id, selected_ids)
+                image = ImageTk.PhotoImage(preview, master=self.root)
                 self.images.append(image)
                 lines = [s.text for s in page.shapes if s.text] if settings["font_path"] is None else []
                 color = "#ffffff" if sum(preview.getpixel((preview.width // 2, preview.height // 2))) < 350 else "#172840"
@@ -873,6 +950,50 @@ class Workbench:
                        command=lambda i=page: jump(i)).grid(row=page // 3, column=page % 3, padx=4, pady=4, sticky="nsew")
         window.preview_images = photos
 
+    def choose_chart_data(self):
+        if self.busy or self.run_id:
+            return
+        selected = self._selected_shapes()
+        if len(selected) != 1 or selected[0].chart_series is None:
+            self.status.set("请选择一个可更新数据的原生单系列柱状图。")
+            return
+        name = filedialog.askopenfilename(parent=self.root, title="选择图表数据 CSV", filetypes=[("CSV 数据", "*.csv")])
+        if not name:
+            return
+        path = Path(name)
+        page = self.pages.current()
+        slide = (self.before or self.after).slides[page]
+        target = ObjectRef(slide_id=slide.slide_id, shape_id=selected[0].shape_id)
+        expected = selected[0].chart_series
+        store, draft = self.store, self.draft
+
+        def load():
+            if path.suffix.lower() != ".csv":
+                raise ValueError("请选择 .csv 格式的数据文件。")
+            sources = load_sources([path])
+            source = sources[path.stem]
+            self.guard_credentials(path.name, source.text)
+            columns = csv_columns(source)
+            if len(columns) < 2:
+                raise ValueError("CSV 至少需要一列类别和一列数值。")
+            return sources, columns
+
+        def choose(result):
+            sources, columns = result
+
+            def apply(category, value):
+                binding = ChartBinding(material_id=path.stem, category_column=category, value_column=value, unit=expected.unit)
+
+                def work():
+                    editable = store or workflow.initialize(Path(self.temp.name) / uuid4().hex, draft, generated=True)
+                    return editable, workflow.stage_chart_data(editable, target, expected, binding, sources)
+
+                self._submit("正在生成图表数据更新候选…", work, lambda item: self._show_edit_candidate(item, page))
+
+            open_chart_data_dialog(self, path.name, columns, apply)
+
+        self._submit("正在读取 CSV 数据…", load, choose)
+
     def edit(self):
         if self.busy or (self.store is None and self.draft is None):
             return
@@ -891,31 +1012,31 @@ class Workbench:
             if self.run_id:
                 raise ValueError("请先确认或放弃正在查看的候选")
             command = explicit_edit(request)
-            if isinstance(command, PictureScale) and not any(shape.kind == "picture" for shape in page.shapes):
-                raise ValueError("当前页没有独立图片。请翻到含图片的页；柱状图和模板背景不属于可缩放图片。")
-            selected = [page.shapes[index] for index in self.objects.curselection()]
+            if isinstance(command, ObjectScale) and not any(shape.kind == command.kind for shape in page.shapes):
+                raise ValueError(f"当前页没有可选的独立{command.label}。请切换到包含该对象的页面。")
+            selected = self._selected_shapes()
             if not selected:
                 raise ValueError("先在列表中选择允许改动的对象，再生成改稿候选。")
-            if isinstance(command, PictureScale):
-                if len(selected) != 1 or selected[0].kind != "picture":
-                    raise ValueError("请只选中一张标有「图片」的对象后再缩放。")
+            if isinstance(command, ObjectScale):
+                if len(selected) != 1 or selected[0].kind != command.kind:
+                    raise ValueError(f"请只选中一个标有「{command.label}」的对象后再缩放。")
                 if not self.geometry_allowed.get():
-                    raise ValueError("已选中图片。请勾选「允许所选对象移动或缩放」。")
+                    raise ValueError(f"已选中{command.label}。请勾选「允许所选对象移动或缩放」。")
             scopes = []
             for shape in selected:
                 fields = set()
                 if shape.kind == "text" and shape.text:
                     fields.add("text")
-                if generated and shape.chart_series:
+                if shape.chart_series:
                     fields.add("chart_series")
-                if self.geometry_allowed.get() and (shape.kind == "picture" or (generated and shape.kind in {"text", "chart"})):
+                if self.geometry_allowed.get() and (shape.kind in {"picture", "chart"} or (generated and shape.text)):
                     fields.update(GEOMETRY_FIELDS)
                 if fields:
                     scopes.append(EditScope(
                         target=ObjectRef(slide_id=page.slide_id, shape_id=shape.shape_id), fields=fields,
                     ))
             if not scopes:
-                raise ValueError("所选对象没有可改字段。请选择文字、图表，或勾选图片的缩放权限。")
+                raise ValueError("所选对象没有可改字段。请选中文字或图表，或勾选图片或图表的缩放权限。")
             planner, paths = (LocalPlanner() if command else self._planner()), self.paths.copy()
             font = self._font() if generated else {}
         except Exception as exc:
@@ -952,8 +1073,9 @@ class Workbench:
             if report.changes:
                 first = report.changes[0].target.slide_id
                 page = next(i for i, slide in enumerate(before.slides) if slide.slide_id == first)
-            self._display(before, after, page)
             self.run_id = run_id
+            ids = {change.target.shape_id for change in report.changes if change.target.slide_id == before.slides[page].slide_id}
+            self._display(before, after, page, ids)
             changes = [
                 f"{c.target.slide_id}/{c.target.shape_id} {c.field}\n"
                 f"{c.before}\n→ {c.after}" for c in report.changes
@@ -971,17 +1093,20 @@ class Workbench:
     def confirm(self):
         if not self.busy and self.store is not None and self.run_id:
             store, run_id = self.store, self.run_id
-            self._submit("正在提交版本…", lambda: store.confirm(run_id), lambda _: self.refresh_project())
+            page, ids = self.pages.current(), {shape.shape_id for shape in self._selected_shapes()}
+            self._submit("正在提交版本…", lambda: store.confirm(run_id), lambda _: self.refresh_project(page, ids))
 
     def discard(self):
         if not self.busy and self.store is not None and self.run_id:
             store, run_id = self.store, self.run_id
-            self._submit("正在放弃候选…", lambda: store.discard(run_id), lambda _: self.refresh_project())
+            page = self.pages.current()
+            self._submit("正在放弃候选…", lambda: store.discard(run_id), lambda _: self.refresh_project(page))
 
     def checkout(self, undo=False):
         if not self.busy and self.store is not None:
             store, version = self.store, None if undo else self.history.get()
-            self._submit("正在切换版本…", lambda: store.checkout(version), lambda _: self.refresh_project())
+            page = self.pages.current()
+            self._submit("正在切换版本…", lambda: store.checkout(version), lambda _: self.refresh_project(page))
 
     def export_draft(self):
         if not self.busy and self.draft:

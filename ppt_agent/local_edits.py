@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import re
+from typing import Literal
 import unicodedata
 
 from ppt_agent.planner import PlanningError
@@ -9,12 +10,18 @@ from ppt_agent.schemas import GEOMETRY_FIELDS, MoveResize, ReplaceText
 from ppt_agent.template_design import ART_PREFIX
 
 SCALE = re.compile(r"(放大|缩小)(到|至)?([0-9]+(?:\.[0-9]+)?%)?")
+OBJECT = r"(?:图片|配图|照片|图表|柱状图|条形图)"
 REPLACE = re.compile(r'(?:把|将)?(?:所选(?:对象|文字)|文字)?[“"]([^”"]+)[”"](?:替换为|改为|改成|换成)[“"]([^”"]*)[”"]')
 
 
 @dataclass(frozen=True)
-class PictureScale:
+class ObjectScale:
     factor: float
+    kind: Literal["picture", "chart"]
+
+    @property
+    def label(self):
+        return "图表" if self.kind == "chart" else "图片"
 
 
 @dataclass(frozen=True)
@@ -29,36 +36,39 @@ def explicit_edit(request):
     if replacement:
         return TextReplacement(*replacement.groups())
     text = re.sub(r"[\s，,]+", "", unicodedata.normalize("NFKC", text))
-    # Accept both “将图片放大” and “放大图片 20%”, without parsing unrelated prose as a command.
-    text = re.sub(r"^(?:把|将)?(?:所选(?:的)?|这张|这幅)?(?:图片|配图|照片)", "", text)
-    text = re.sub(r"(?<=放大|缩小)(?:所选(?:的)?|这张|这幅)?(?:图片|配图|照片)", "", text)
+    text = re.sub(r"^(?:把|将)", "", text)
+    noun = re.search(OBJECT, text)
+    kind = "chart" if noun and noun.group() in ("图表", "柱状图", "条形图") else "picture"
+    prefix = r"(?:所选(?:的)?|这张|这幅|这个)?"
+    text = re.sub(r"^" + prefix + OBJECT, "", text)
+    text = re.sub(r"(?<=放大|缩小)" + prefix + OBJECT, "", text)
     if match := SCALE.fullmatch(text):
         verb, absolute, percent = match.groups()
         amount = float(percent[:-1]) / 100 if percent else 0.2
         factor = amount if absolute else (1 + amount if verb == "放大" else 1 - amount)
         if not 0 < factor <= 10 or ((verb == "放大") != (factor > 1)) or factor == 1:
-            raise PlanningError("缩放比例无效。可以输入「将图片放大 20%」或「缩小到 80%」。")
-        return PictureScale(factor)
+            raise PlanningError("缩放比例无效。可以输入「将图表缩小到 50%」或「将图片放大 20%」。")
+        return ObjectScale(factor, kind)
     return None
 
 
 def build_local_operation(command, scopes, objects, snapshot):
-    if isinstance(command, PictureScale):
+    if isinstance(command, ObjectScale):
         choices = [(scope, objects.get(scope.target.key)) for scope in scopes]
-        if len(choices) != 1 or choices[0][1] is None or choices[0][1].kind != "picture":
-            raise PlanningError("请只选中一张标有「图片」的对象后再缩放。")
+        if len(choices) != 1 or choices[0][1] is None or choices[0][1].kind != command.kind:
+            raise PlanningError(f"请只选中一个标有「{command.label}」的对象后再缩放。")
         scope, shape = choices[0]
         if not set(GEOMETRY_FIELDS) <= scope.fields:
-            raise PlanningError("已选中图片。请勾选「允许所选对象移动或缩放」。")
+            raise PlanningError(f"已选中{command.label}。请勾选「允许所选对象移动或缩放」。")
         left, top, width, height = shape.bounds_emu
         if width <= 0 or height <= 0:
-            raise PlanningError("这张图片的原始尺寸无效。")
+            raise PlanningError(f"所选{command.label}的原始尺寸无效。")
         # Full-height template photos can grow past the page edge and render as clipped artwork.
         allowance = 1.5 if edge_template_photo(shape, snapshot) else 1.0
         factor = min(command.factor, allowance * snapshot.width_emu / width, allowance * snapshot.height_emu / height)
         new_width, new_height = max(1, round(width * factor)), max(1, round(height * factor))
         if command.factor > 1 and (new_width, new_height) == (width, height):
-            raise PlanningError("这张图片已达到页面可容纳的尺寸。可以先缩小，或在 PowerPoint 中裁剪图片。")
+            raise PlanningError(f"所选{command.label}已达到页面可容纳的尺寸。可以先缩小或换一个对象。")
         def place(start, old, new, limit):
             if new > limit:
                 return (limit - new) // 2

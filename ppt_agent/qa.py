@@ -47,7 +47,8 @@ def _draw_chart(draw, series: ChartSeries, bounds: tuple[int, ...], font, color)
 
     baseline = ordinate(0)
     draw.line((chart_left, baseline, chart_left + chart_width, baseline), fill="#64748b")
-    draw.text((left, top), series.unit, fill="#172840", font=font)
+    if font is not None:
+        draw.text((left, top), series.unit, fill="#172840", font=font)
     for index, (label, value) in enumerate(zip(series.categories, series.values, strict=True)):
         middle = chart_left + (index + 0.5) * step
         end = ordinate(value)
@@ -56,10 +57,8 @@ def _draw_chart(draw, series: ChartSeries, bounds: tuple[int, ...], font, color)
              round(middle + step * 0.28), max(end, baseline)),
             fill=color or "#2067ad",
         )
-        draw.text(
-            (round(middle), chart_top + chart_height + 5), label,
-            font=font, fill="#172840", anchor="mt"
-        )
+        if font is not None:
+            draw.text((round(middle), chart_top + chart_height + 5), label, font=font, fill="#172840", anchor="mt")
 
 
 def make_preview(
@@ -68,6 +67,28 @@ def make_preview(
     """Return an approximate image and the IDs of text boxes with measured overflow."""
     image, overflow = _preview(snapshot, slide_id, font_path, font_index)
     return image, list(overflow)
+
+
+def highlight_selection(image, deck, slide_id, selected_ids):
+    """Draw a visible UI-only outline and object ID at the preview's final size."""
+    slide = next(slide for slide in deck.slides if slide.slide_id == slide_id)
+    sx, sy = image.width / deck.width_emu, image.height / deck.height_emu
+    draw = ImageDraw.Draw(image)
+    for shape in slide.shapes:
+        if shape.shape_id not in selected_ids:
+            continue
+        x, y, width, height = shape.bounds_emu
+        left, top = max(0, round(x * sx)), max(0, round(y * sy))
+        right, bottom = min(image.width - 1, round((x + width) * sx)), min(image.height - 1, round((y + height) * sy))
+        if left > right or top > bottom:
+            continue
+        draw.rectangle((max(0, left - 1), max(0, top - 1), min(image.width - 1, right + 1),
+                        min(image.height - 1, bottom + 1)), outline="white", width=4)
+        draw.rectangle((left, top, right, bottom), outline="#0873df", width=2)
+        label = str(shape.shape_id)
+        if right - left >= len(label) * 7 + 8 and bottom - top >= 17:
+            draw.rectangle((left, top, left + len(label) * 7 + 6, top + 16), fill="#0873df")
+            draw.text((left + 3, top + 1), label, fill="white")
 
 
 @lru_cache(maxsize=2)
@@ -159,8 +180,8 @@ def _preview(snapshot, slide_id, font_path, font_index):
         left, top, width, height = (round(value * scale) for value in shape.bounds_emu)
         if shape.chart_background and width > 0 and height > 0:
             draw.rectangle((left, top, left + width, top + height), fill=shape.chart_background)
-        if shape.chart_series and font_data is not None:
-            font = scaled_font(16)
+        if shape.chart_series:
+            font = scaled_font(16) if font_data is not None else None
             _draw_chart(draw, shape.chart_series, (left, top, width, height), font, shape.color)
         if shape.image_sha256 and width > 0 and height > 0:
             with Image.open(BytesIO(snapshot._images[shape.image_sha256])) as asset:
@@ -231,8 +252,9 @@ def check_edit(
 
     unverified = ["真实 PowerPoint 渲染效果"]
     affected = {c.target.slide_id for c in changes if c.field != "chart_series"}
-    if generated:
-        moved = {c.target.key for c in changes if c.field in GEOMETRY_FIELDS}
+    moved = {c.target.key for c in changes if c.field in GEOMETRY_FIELDS
+             and (generated or original_shapes[c.target.key].kind == "chart")}
+    if moved:
         old_pairs = _overlap_areas(before)
         for (slide_id, first, second), area in _overlap_areas(after).items():
             excess = area - old_pairs.get((slide_id, first, second), 0)
@@ -281,7 +303,7 @@ def _overlap_areas(snapshot: DeckSnapshot) -> dict[tuple[int, int, int], int]:
     areas = {}
     for slide in snapshot.slides:
         items = [shape for shape in slide.shapes if not shape.name.startswith(ART_PREFIX)
-                 and (shape.text or shape.chart_series or shape.image_sha256)]
+                 and (shape.text or shape.kind == "chart" or shape.image_sha256)]
         for first, second in combinations(sorted(items, key=lambda shape: shape.shape_id), 2):
             x, y, width, height = first.bounds_emu
             a, b, other_width, other_height = second.bounds_emu

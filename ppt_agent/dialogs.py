@@ -102,6 +102,32 @@ def open_theme_dialog(app):
     ttk.Button(frame, text="应用风格", style="Primary.TButton", command=save).pack(anchor="e")
 
 
+def open_chart_data_dialog(app, filename, columns, apply):
+    window = tk.Toplevel(app.root)
+    window.title("选择图表数据列")
+    window.transient(app.root)
+    frame = ttk.Frame(window, padding=16)
+    frame.pack(fill="both", expand=True)
+    ttk.Label(frame, text=filename, wraplength=330).pack(anchor="w", pady=(0, 8))
+    category = tk.StringVar(value=columns[0])
+    value = tk.StringVar(value=columns[1])
+    for label, variable in (("类别列", category), ("数值列", value)):
+        ttk.Label(frame, text=label).pack(anchor="w")
+        ttk.Combobox(frame, values=columns, textvariable=variable, state="readonly", width=32).pack(fill="x", pady=(0, 8))
+    ttk.Label(frame, text="生成候选后，可查看数据差异并确认。", wraplength=330).pack(anchor="w")
+
+    def submit():
+        if category.get() == value.get():
+            messagebox.showerror("图表数据", "类别列和数值列需要选择不同的列。", parent=window)
+            return
+        category_column, value_column = category.get(), value.get()
+        window.destroy()
+        apply(category_column, value_column)
+
+    ttk.Button(frame, text="生成数据更新候选", style="Primary.TButton", command=submit).pack(anchor="e", pady=(8, 0))
+    window.grab_set()
+
+
 class ImageDialog:
     def __init__(self, app):
         self.app = app

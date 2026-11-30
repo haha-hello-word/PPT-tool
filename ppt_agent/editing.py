@@ -5,7 +5,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from xml.etree import ElementTree
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 from lxml import etree
 from pptx import Presentation
@@ -102,7 +102,7 @@ def _require_unique_part(part) -> None:
         raise ValueError("图表或工作簿被其他对象共享")
 
 
-def _chart(shape, operation: UpdateChart, sources: SourceIndex):
+def _chart(shape, operation: UpdateChart, sources: SourceIndex, *, generated: bool):
     old_series = _inspect_shape(shape).chart_series
     if old_series is None or old_series != operation.expected_series:
         raise ValueError("原生单系列柱状图与补丁前置条件不符")
@@ -116,6 +116,11 @@ def _chart(shape, operation: UpdateChart, sources: SourceIndex):
         raise ValueError("找不到图表的嵌入工作簿")
     _require_unique_part(chart_part)
     _require_unique_part(workbook_part)
+    if not generated:
+        try:
+            _verify_workbook(workbook_part.blob, old_series, imported=True)
+        except (ValueError, OSError, KeyError, IndexError, BadZipFile, ElementTree.ParseError) as exc:
+            raise ValueError("此外部图表的数据表含额外内容、公式或非标准列。请在 PowerPoint 中编辑数据。") from exc
     data = CategoryChartData()
     data.categories = new_series.categories
     data.add_series(new_series.unit, new_series.values)
@@ -125,11 +130,25 @@ def _chart(shape, operation: UpdateChart, sources: SourceIndex):
     )
 
 
-def _verify_workbook(raw: bytes, series: ChartSeries) -> None:
+def _verify_workbook(raw: bytes, series: ChartSeries, *, imported: bool = False) -> None:
     with ZipFile(BytesIO(raw)) as workbook:
-        strings = ElementTree.fromstring(workbook.read("xl/sharedStrings.xml"))
-        shared = ["".join(item.itertext()) for item in strings.findall("{*}si")]
-        sheet = ElementTree.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
+        names = workbook.namelist()
+        worksheets = [name for name in names if name.startswith("xl/worksheets/")
+                      and name.count("/") == 2 and name.endswith(".xml")]
+        if len(worksheets) != 1 or any(name.startswith(("xl/externalLinks/", "xl/tables/", "xl/vbaProject", "xl/connections.xml"))
+                                       for name in names):
+            raise ValueError("工作簿不是独立的单表图表数据。")
+        if imported:
+            book = ElementTree.fromstring(workbook.read("xl/workbook.xml"))
+            if book.find("{*}definedNames") is not None:
+                raise ValueError("数据表包含命名区域。")
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            strings = ElementTree.fromstring(workbook.read("xl/sharedStrings.xml"))
+            shared = ["".join(text.text or "" for text in item.findall(".//{*}t")) for item in strings.findall("{*}si")]
+        sheet = ElementTree.fromstring(workbook.read(worksheets[0]))
+        if sheet.find(".//{*}f") is not None:
+            raise ValueError("数据表含公式。")
         cells = {cell.attrib["r"]: cell for cell in sheet.findall(".//{*}c")}
 
     expected = {"B1": series.unit}
@@ -138,9 +157,18 @@ def _verify_workbook(raw: bytes, series: ChartSeries) -> None:
         expected[f"B{row}"] = value
     actual = {}
     for name, cell in cells.items():
+        kind = cell.get("t")
+        if kind == "inlineStr":
+            actual[name] = "".join(text.text or "" for text in cell.findall(".//{*}t"))
+            continue
         value = cell.findtext("{*}v")
         if value is not None:
-            actual[name] = shared[int(value)] if cell.get("t") == "s" else float(value)
+            if kind == "s":
+                actual[name] = shared[int(value)]
+            else:
+                actual[name] = value if kind == "str" else float(value)
+    if imported and isinstance(actual.get("A1"), str):
+        del actual["A1"]
     if actual != expected:
         raise ValueError("嵌入工作簿与预期数据不一致")
 
@@ -193,9 +221,9 @@ def apply_patch(
         if operation.target.key not in targets:
             raise ValueError(f"找不到目标对象：{operation.target.key}")
         slide, shape = targets[operation.target.key]
-        external_picture = not generated and isinstance(operation, MoveResize) and is_embedded_picture(shape)
-        if not generated and not (isinstance(operation, (ReplaceText, SetFont)) or external_picture):
-            raise ValueError("外部文稿支持普通文本框的文字替换、字体调整和顶层内嵌图片缩放。")
+        external_resize = not generated and isinstance(operation, MoveResize) and (is_embedded_picture(shape) or shape.has_chart)
+        if not generated and not (isinstance(operation, (ReplaceText, SetFont, UpdateChart)) or external_resize):
+            raise ValueError("外部文稿支持文字、字体、顶层内嵌图片和原生图表的指定修改。")
         if isinstance(operation, ReplaceText):
             change, node_path, replacement = _replace(slide, shape, operation, generated)
             changes.append(change)
@@ -214,10 +242,10 @@ def apply_patch(
                 )
         elif isinstance(operation, MoveResize):
             part_name = str(slide.part.partname).lstrip("/")
-            if external_picture:
-                transform = shape.element.spPr.xfrm
+            if external_resize:
+                transform = shape.element.xfrm if shape.has_chart else shape.element.spPr.xfrm
                 if transform is None or transform.off is None or transform.ext is None:
-                    raise ValueError("图片缺少独立的位置或尺寸属性。请在 PowerPoint 中调整后重新导入。")
+                    raise ValueError("对象缺少独立的位置或尺寸属性。请在 PowerPoint 中调整后重新导入。")
                 tree = slide.element.getroottree()
                 for field, value in operation.changes().items():
                     node, key = {"left": (transform.off, "x"), "top": (transform.off, "y"),
@@ -226,7 +254,7 @@ def apply_patch(
             changes.extend(_move(shape, operation))
             parts[part_name] = slide.part
         else:
-            change, chart_parts = _chart(shape, operation, sources)
+            change, chart_parts = _chart(shape, operation, sources, generated=generated)
             changes.append(change)
             for part in chart_parts:
                 parts[str(part.partname).lstrip("/")] = part

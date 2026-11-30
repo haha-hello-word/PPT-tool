@@ -14,7 +14,7 @@ class LocalPlanner:
             return self._outline(Brief.model_validate(context["brief"]), context["sources"])
         if step == "deck":
             return self._deck(Outline.model_validate(context["outline"]), context["sources"])
-        raise PlanningError("本地改稿支持图片缩放和明确的文字替换。复杂改稿可切换到在线模型。")
+        raise PlanningError("本地改稿支持图片和图表缩放、明确的文字替换。可通过「更新图表数据…」载入 CSV。")
 
     @staticmethod
     def _outline(brief, sources):

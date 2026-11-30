@@ -52,6 +52,16 @@ def start_edit(
         return store.stage(patch, candidate, report), report
 
 
+def stage_chart_data(store, target, expected_series, binding, sources):
+    version, _ = store.active()
+    patch = Patch(
+        base_version_id=version.version_id, base_sha256=version.sha256,
+        allowed=[EditScope(target=target, fields={"chart_series"})],
+        operations=[UpdateChart(op="update_chart_from_csv", target=target, expected_series=expected_series, binding=binding)],
+    )
+    return start_edit(store, patch, sources)[0]
+
+
 def plan_outline(
     planner: Planner, brief: Brief, sources: SourceIndex, *, evidence: list[dict] | None = None,
 ) -> Outline:

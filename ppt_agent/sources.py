@@ -120,6 +120,20 @@ def resolve_evidence(index: SourceIndex, reference: SourceRef) -> str:
     return "\n".join(lines[reference.first_line - 1:reference.last_line])
 
 
+def _csv_header(reader, source):
+    headers = [name.strip() for name in next(reader, [])]
+    if not headers or "" in headers or len(set(headers)) != len(headers):
+        raise ValueError(f"{source.path.name} 第 1 行：表头缺失、为空或重复")
+    return headers
+
+
+def csv_columns(source: Source) -> list[str]:
+    try:
+        return _csv_header(csv.reader(StringIO(source.text, newline=""), strict=True), source)
+    except csv.Error as exc:
+        raise ValueError(f"{source.path.name} 的 CSV 表头格式无效") from exc
+
+
 def read_series(index: SourceIndex, binding: ChartBinding) -> ChartSeries:
     source = index.get(binding.material_id)
     if source is None or source.path.suffix.lower() != ".csv":
@@ -128,9 +142,7 @@ def read_series(index: SourceIndex, binding: ChartBinding) -> ChartSeries:
     categories: list[str] = []
     values: list[float] = []
     try:
-        headers = [name.strip() for name in next(reader, [])]
-        if not headers or "" in headers or len(set(headers)) != len(headers):
-            raise ValueError(f"{source.path.name} 第 1 行：表头缺失、为空或重复")
+        headers = _csv_header(reader, source)
         for column in (binding.category_column, binding.value_column):
             if column not in headers:
                 raise ValueError(f"{source.path.name} 第 1 行：缺少列 {column}")

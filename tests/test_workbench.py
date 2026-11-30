@@ -515,3 +515,72 @@ def test_unsaved_draft_lists_images_and_saves_edit_history(monkeypatch, tmp_path
         assert app.after.slides[0].background == (231, 241, 249)
     finally:
         app.close()
+
+
+def test_external_chart_can_be_selected_highlighted_resized_and_updated(monkeypatch, tmp_path):
+    from PIL import ImageTk
+    from tkinter import ttk
+    from ppt_agent import workflow
+    from ppt_agent.app import LOCAL
+    from ppt_agent.pptx_io import build_deck
+    from ppt_agent.schemas import DeckSpec
+    from ppt_agent.sources import load_sources
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    sources = load_sources([FIXTURES / "notes.md", FIXTURES / "survey_v1.csv"])
+    original = build_deck(DeckSpec.model_validate_json((FIXTURES / "deck.json").read_bytes()), sources, tmp_path / "draft.pptx")
+    store = workflow.initialize(tmp_path / "external", original, generated=False)
+    monkeypatch.setattr("ppt_agent.app.discover_font", lambda: None)
+    monkeypatch.setattr("ppt_agent.app.filedialog.askdirectory", lambda **_: str(store.root))
+    monkeypatch.setattr("ppt_agent.app.filedialog.askopenfilename", lambda **_: str(FIXTURES / "survey_v2.csv"))
+    app = Workbench(root)
+    errors = []
+    monkeypatch.setattr(app, "_error", errors.append)
+    blue = (8, 115, 223)
+
+    def marked(image):
+        raster = ImageTk.getimage(image).convert("RGB")
+        return any(color == blue for _, color in raster.getcolors(raster.width * raster.height))
+
+    try:
+        app.mode.set(LOCAL)
+        app.open_project()
+        _wait(app)
+        app.turn_page(3)
+        assert not marked(app.images[0])
+        row = next(i for i, label in enumerate(app.objects.get(0, "end")) if " · 图表 · " in label)
+        assert app.objects.get(row).startswith("▥")
+        app.objects.selection_set(row)
+        app.objects.event_generate("<<ListboxSelect>>")
+        root.update()
+        assert marked(app.images[0]) and not app.chart_data_button.instate(["disabled"])
+        assert "Agent.checkmark" in ttk.Style(root).element_names()
+        app.geometry_check.invoke()
+        assert app.geometry_allowed.get() and app.geometry_check.instate(["selected"])
+        bounds = app.before.slides[3].shapes[row].bounds_emu
+        app.edit_text.insert("1.0", "将图表缩小50%")
+        app.edit_button.invoke()
+        _wait(app)
+        assert not errors and all(marked(image) for image in app.images)
+        assert app.after.slides[3].shapes[row].bounds_emu[2:] == tuple(round(value * .5) for value in bounds[2:])
+        app.confirm_button.invoke()
+        _wait(app)
+        assert app.pages.current() == 3 and app.objects.curselection() == (row,)
+        app.chart_data_button.invoke()
+        _wait(app)
+        dialog = next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+        frame = dialog.winfo_children()[0]
+        button = next(child for child in frame.winfo_children() if isinstance(child, ttk.Button))
+        button.invoke()
+        _wait(app)
+        assert not errors and app.after.slides[3].shapes[row].chart_series.values == [14, 9, 7]
+        app.discard_button.invoke()
+        _wait(app)
+        app.turn_page(-1)
+        assert not app.objects.curselection() and not marked(app.images[0])
+        assert app.chart_data_button.instate(["disabled"])
+    finally:
+        app.close()
