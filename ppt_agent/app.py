@@ -19,7 +19,7 @@ from ppt_agent.planner import ApiPlanner, ReplayPlanner
 from ppt_agent.pptx_io import inspect_deck
 from ppt_agent.qa import make_preview
 from ppt_agent.schemas import Brief, CheckReport, EditScope, ObjectRef
-from ppt_agent.sources import SOURCE_EXTENSIONS, load_sources, planning_context
+from ppt_agent.sources import SOURCE_FILETYPES, load_sources, planning_context
 from ppt_agent.templates import TemplateLibrary
 from ppt_agent.themes import THEMES, recommend_theme
 from ppt_agent.versions import VersionStore
@@ -28,12 +28,14 @@ from ppt_agent.versions import VersionStore
 FIXTURES = Path(__file__).resolve().parents[1] / "evals" / "fixtures"
 GENERATED = "本工具文稿"
 EXTERNAL = "外部文稿"
+OFFLINE = "离线回放"
+ONLINE = "在线模型"
 
 
 class Workbench:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("PPT Agent")
+        root.title("PPT Agent 0.4")
         root.geometry("1350x800")
         root.minsize(980, 680)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -49,7 +51,9 @@ class Workbench:
         self.before = self.after = None
         self.images = []
 
-        self.mode = tk.StringVar(value="离线回放")
+        self.mode = tk.StringVar(value=OFFLINE)
+        self._active_mode = OFFLINE
+        self.mode_note = tk.StringVar()
         self.replay_file = tk.StringVar(value=str(FIXTURES / "agent_replay.json"))
         selected_font = discover_font()
         self.font_path = tk.StringVar(value=str(selected_font[0]) if selected_font else "")
@@ -74,6 +78,8 @@ class Workbench:
         self.project_label = tk.StringVar(value="尚未打开项目")
         self.geometry_allowed = tk.BooleanVar(value=False)
         self._build()
+        self.mode.trace_add("write", self._mode_changed)
+        self._sync_controls()
 
     def _configure_style(self):
         families = set(tkfont.families(self.root))
@@ -93,10 +99,15 @@ class Workbench:
         toolbar = ttk.Frame(self.root, padding=10)
         toolbar.pack(fill="x")
         ttk.Label(toolbar, text="模型").pack(side="left")
-        ttk.Combobox(toolbar, textvariable=self.mode, values=("离线回放", "在线模型"),
-                     state="readonly", width=9).pack(side="left", padx=5)
-        ttk.Button(toolbar, text="模型设置…", command=lambda: open_model_dialog(self)).pack(side="left")
-        ttk.Button(toolbar, text="回放文件…", command=self.choose_replay).pack(side="left")
+        self.mode_picker = ttk.Combobox(toolbar, textvariable=self.mode, values=(OFFLINE, ONLINE),
+                                        state="readonly", width=9)
+        self.mode_picker.pack(side="left", padx=5)
+        self.model_settings = ttk.Button(toolbar, text="模型设置…", command=lambda: open_model_dialog(self))
+        self.model_settings.pack(side="left")
+        self.mode_actions = ttk.Frame(toolbar)
+        self.mode_actions.pack(side="left")
+        self.replay_button = ttk.Button(self.mode_actions, text="回放文件…", command=self.choose_replay)
+        self.clear_model_button = ttk.Button(self.mode_actions, text="清除 API", command=self.clear_online_model)
         ttk.Button(toolbar, text="Agent 能力", command=self.show_capabilities).pack(side="left", padx=4)
         ttk.Button(toolbar, textvariable=self.font_label, command=self.choose_font).pack(side="left", padx=6)
         ttk.Button(toolbar, text="选择材料", command=self.choose_materials).pack(side="left", padx=(12, 4))
@@ -154,6 +165,7 @@ class Workbench:
 
     def _build_generation(self):
         tab = self.generation
+        ttk.Label(tab, textvariable=self.mode_note, wraplength=290).pack(anchor="w", pady=(0, 6))
         self.brief_vars = {}
         for key, label, default in (
             ("topic", "主题", ""), ("audience", "受众", "课程老师和同学"),
@@ -172,13 +184,17 @@ class Workbench:
         templates.pack(fill="x", pady=(0, 4))
         ttk.Button(templates, text="本地模板库…", command=self.open_templates).pack(side="left")
         ttk.Label(templates, textvariable=self.template_label, width=18).pack(side="left", padx=5)
-        ttk.Button(tab, text="加载问卷演示材料", command=self.load_demo).pack(fill="x", pady=2)
-        ttk.Checkbutton(tab, text="在线识别所选图片内容", variable=self.read_pictures).pack(anchor="w", pady=2)
-        ttk.Button(tab, text="生成大纲", command=self.plan).pack(fill="x", pady=2)
+        mode_options = ttk.Frame(tab)
+        mode_options.pack(fill="x")
+        self.demo_button = ttk.Button(mode_options, text="加载问卷演示材料", command=self.load_demo)
+        self.vision_button = ttk.Checkbutton(mode_options, text="在线识别所选图片内容", variable=self.read_pictures)
+        self.plan_button = ttk.Button(tab, text="生成大纲", command=self.plan)
+        self.plan_button.pack(fill="x", pady=2)
         self.outline_view = tk.Text(tab, width=31, height=13, wrap="word", state="disabled")
         self.outline_view.pack(fill="both", expand=True, pady=6)
         self.outline_view.bind("<Double-1>", self.jump_from_outline)
-        ttk.Button(tab, text="确认大纲并生成候选 PPT", command=self.generate, style="Primary.TButton").pack(fill="x", pady=2)
+        self.generate_button = ttk.Button(tab, text="确认大纲并生成候选 PPT", command=self.generate, style="Primary.TButton")
+        self.generate_button.pack(fill="x", pady=2)
         save_actions = ttk.Frame(tab)
         save_actions.pack(fill="x", pady=3)
         ttk.Button(save_actions, text="保存为项目…", command=self.save_draft).pack(side="left", fill="x", expand=True)
@@ -198,7 +214,8 @@ class Workbench:
         ttk.Label(tab, text="改稿指令").pack(anchor="w")
         self.edit_text = tk.Text(tab, width=30, height=3, wrap="word")
         self.edit_text.pack(fill="x", pady=(2, 5))
-        ttk.Button(tab, text="生成改稿候选", command=self.edit, style="Primary.TButton").pack(fill="x")
+        self.edit_button = ttk.Button(tab, text="生成改稿候选", command=self.edit, style="Primary.TButton")
+        self.edit_button.pack(fill="x")
         self.pending = ttk.Combobox(tab, state="readonly", width=23)
         self.pending.pack(fill="x", pady=(8, 2))
         self.pending.bind("<<ComboboxSelected>>", lambda _: self.restore_candidate())
@@ -230,6 +247,7 @@ class Workbench:
         if self.busy:
             return
         self.busy = True
+        self._sync_controls()
         self.status.set(label)
         future = self.executor.submit(work)
 
@@ -242,13 +260,78 @@ class Workbench:
                 done(future.result())
             except Exception as exc:
                 self._error(exc)
+            finally:
+                self._sync_controls()
 
         self.root.after(65, poll)
+
+    @property
+    def is_online(self):
+        return self.mode.get() == ONLINE
+
+    @property
+    def online_ready(self):
+        return self.is_online and self.online_planner is not None
+
+    def _invalidate_outline(self):
+        self.outline = None
+        self.illustrations.clear()
+        self._text(self.outline_view, "")
+
+    def _mode_changed(self, *_):
+        if self.mode.get() != self._active_mode:
+            self._active_mode = self.mode.get()
+            self.read_pictures.set(False)
+            self._invalidate_outline()
+            self.status.set("已切换模式，可重新生成大纲")
+        self._sync_controls()
+
+    def _sync_controls(self):
+        if self.is_online:
+            self.replay_button.pack_forget()
+            self.demo_button.pack_forget()
+            self.clear_model_button.pack(side="left")
+            self.vision_button.pack(anchor="w", pady=2)
+            self.mode_note.set(f"当前模型为 {self.online_planner.model}。可使用自己的材料。" if self.online_ready
+                               else "请在「模型设置…」配置 API，再用自己的材料生成。")
+        else:
+            self.clear_model_button.pack_forget()
+            self.vision_button.pack_forget()
+            self.replay_button.pack(side="left")
+            self.demo_button.pack(fill="x", pady=2)
+            self.mode_note.set("离线回放使用演示材料或自己的回放文件。")
+        ready = not self.busy and (not self.is_online or self.online_ready)
+        for widget, enabled in (
+            (self.mode_picker, not self.busy), (self.model_settings, not self.busy),
+            (self.clear_model_button, not self.busy and self.online_ready),
+            (self.demo_button, not self.busy), (self.replay_button, not self.busy),
+            (self.vision_button, not self.busy and self.online_ready), (self.plan_button, ready),
+            (self.generate_button, ready and self.outline is not None), (self.edit_button, ready and self.store is not None),
+        ):
+            widget.state(["!disabled" if enabled else "disabled"])
+
+    def set_online_model(self, planner: ApiPlanner):
+        self.online_planner = planner
+        self._invalidate_outline()
+        self.read_pictures.set(False)
+        self.mode.set(ONLINE)
+        self.status.set(f"已应用模型 {planner.model}，生成大纲时发起请求")
+
+    def clear_online_model(self):
+        if self.busy:
+            return
+        self.online_planner = None
+        self.read_pictures.set(False)
+        self._invalidate_outline()
+        self.mode.set(OFFLINE)
+        self.status.set("已清除会话 API 配置并切回离线回放")
 
     def choose_replay(self):
         file = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
         if file:
             self.replay_file.set(file)
+            self._invalidate_outline()
+            self._sync_controls()
 
     def choose_font(self):
         open_font_dialog(self)
@@ -319,21 +402,23 @@ class Workbench:
         self.status.set(f"已选用 {entry.name}，生成时将使用其母版和版式" if entry else "已切换到内置风格")
 
     def choose_materials(self):
-        files = filedialog.askopenfilenames(filetypes=[
-            ("课程材料及图片", " ".join("*" + ext for ext in sorted(SOURCE_EXTENSIONS))),
-            ("所有文件", "*"),
-        ])
+        if self.busy:
+            return
+        files = filedialog.askopenfilenames(filetypes=SOURCE_FILETYPES)
         if files:
             self._set_materials([Path(file) for file in files])
 
     def _set_materials(self, paths):
+        if paths != self.paths:
+            self._invalidate_outline()
         self.paths = paths
         self.materials.set("、".join(path.name for path in paths))
+        self._sync_controls()
 
     def load_demo(self):
         if self.busy:
             return
-        self.mode.set("离线回放")
+        self.mode.set(OFFLINE)
         self.read_pictures.set(False)
         self.replay_file.set(str(FIXTURES / "agent_replay.json"))
         self.set_template(None, None)
@@ -342,9 +427,11 @@ class Workbench:
         self._set_materials([FIXTURES / "notes.md", FIXTURES / "survey_v1.csv"])
 
     def _planner(self):
-        if self.mode.get() == "离线回放":
+        if not self.is_online:
             return ReplayPlanner.load(Path(self.replay_file.get()))
-        return self.online_planner or ApiPlanner.from_environment()
+        if not self.online_ready:
+            raise ValueError("请在「模型设置…」应用在线 API 配置")
+        return self.online_planner
 
     def _font(self):
         path = self.font_path.get()
@@ -393,7 +480,7 @@ class Workbench:
     def show_capabilities(self):
         messagebox.showinfo("Agent 能力", (
             "知识库：本地材料索引，按关键词检索段落及行号；SQLite 保存项目、补丁和版本。\n\n"
-            "内置 MCP（stdio）：主题建议、材料证据检索、Wikimedia 图片搜索。\n\n"
+            "内置 MCP（stdio）：主题建议和材料证据检索。在线模式可搜索 Wikimedia 图片。\n\n"
             "本地工具：PPTX 原生导出、样式与排版检查、差异验证、候选确认和撤销。\n\n"
             "模型：DeepSeek 或兼容 API。选择在线模型才会向该服务发送文本摘录。"
         ), parent=self.root)
@@ -406,19 +493,21 @@ class Workbench:
             brief = Brief.model_validate(params)
             if not self.paths:
                 raise ValueError("请先选择材料")
-            sources, planner = load_sources(self.paths), self._planner()
+            paths, planner = self.paths.copy(), self._planner()
             if (isinstance(planner, ReplayPlanner) and Path(self.replay_file.get()).resolve() ==
                 (FIXTURES / "agent_replay.json").resolve() and
-                (brief.topic != "课程数据整理工具调研" or set(sources) != {"notes", "survey_v1"})):
-                raise ValueError("当前回放对应问卷样例。自己的材料请选择「模型设置…」接入在线模型")
+                (brief.topic != "课程数据整理工具调研" or {path.stem for path in paths} != {"notes", "survey_v1"})):
+                raise ValueError("内置回放使用问卷演示材料。可加载演示、选择自己的回放文件，或接入在线模型")
         except Exception as exc:
             self._error(exc)
             return
 
         keyword = self.theme_keyword.get()
-        use_vision = self.read_pictures.get()
+        use_vision = self.online_ready and self.read_pictures.get()
+        self._invalidate_outline()
 
         def work():
+            sources = load_sources(paths)
             evidence_sources = workflow.describe_material_images(planner, sources) if use_vision else sources
             materials = planning_context(evidence_sources)
             try:
@@ -435,7 +524,7 @@ class Workbench:
 
         def done(result):
             outline, self.effective_theme, evidence_sources = result
-            self.outline = (outline, evidence_sources, planner)
+            self.outline = (outline, evidence_sources)
             self.illustrations.clear()
             self.theme_status.set(THEMES[self._theme(brief.topic)].label)
             self.draft = None
@@ -448,16 +537,18 @@ class Workbench:
         self._submit("正在检索材料并规划大纲…", work, done)
 
     def generate(self):
-        if self.busy or self.outline is None:
+        if self.busy:
+            return
+        if self.outline is None:
+            self.status.set("请先生成大纲，再确认并生成候选 PPT")
             return
         try:
             font = self._font()
+            planner = self._planner()
         except Exception as exc:
             self._error(exc)
             return
-        outline, sources, planner = self.outline
-        if isinstance(planner, ReplayPlanner):
-            planner = ReplayPlanner.load(Path(self.replay_file.get()))
+        outline, sources = self.outline
         theme = self._theme(self.brief_vars["topic"].get())
         artwork = dict(self.illustrations)
         selected_template = self.selected_template

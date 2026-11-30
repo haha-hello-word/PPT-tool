@@ -23,6 +23,26 @@ type SourceIndex = dict[str, Source]
 
 TEXT_EXTENSIONS = {".md", ".txt", ".csv", ".docx", ".pdf", ".pptx"}
 SOURCE_EXTENSIONS = TEXT_EXTENSIONS | IMAGE_EXTENSIONS
+SOURCE_FILETYPES = (
+    ("课程材料及图片", tuple("*" + ext for ext in sorted(SOURCE_EXTENSIONS))),
+    ("PowerPoint 文稿", "*.pptx"),
+    ("所有文件", "*"),
+)
+
+
+def _presentation_lines(shapes):
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    for shape in shapes:
+        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            yield from _presentation_lines(shape.shapes)
+        elif shape.has_text_frame and shape.text_frame.text.strip():
+            yield shape.text_frame.text
+        elif shape.has_table:
+            for row in shape.table.rows:
+                cells = [cell.text for cell in row.cells if not cell.is_spanned]
+                if any(cell.strip() for cell in cells):
+                    yield " | ".join(cells)
 
 
 def _extract_text(raw: bytes, suffix: str) -> str:
@@ -49,12 +69,16 @@ def _extract_text(raw: bytes, suffix: str) -> str:
         return "\n".join(f"[PDF 第 {number} 页]\n{text}" for number, text in pages)
     if suffix == ".pptx":
         from pptx import Presentation
+        from zipfile import BadZipFile
 
-        deck = Presentation(BytesIO(raw))
-        return "\n".join(
-            f"[原 PPT 第 {number} 页]\n" + "\n".join(s.text_frame.text for s in slide.shapes if s.has_text_frame)
-            for number, slide in enumerate(deck.slides, 1)
-        )
+        try:
+            deck = Presentation(BytesIO(raw))
+        except (BadZipFile, ValueError, KeyError) as exc:
+            raise ValueError("请用 PowerPoint 或 WPS 另存为标准 .pptx 后重新选择") from exc
+        pages = [(i, list(_presentation_lines(slide.shapes))) for i, slide in enumerate(deck.slides, 1)]
+        if not any(lines for _, lines in pages):
+            raise ValueError("PPTX 未找到可提取文字。纯图片页面可先导出为图片或提取文字后作为材料")
+        return "\n".join(f"[原 PPT 第 {i} 页]\n" + "\n".join(lines) for i, lines in pages if lines)
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw.decode("utf-16")
     try:

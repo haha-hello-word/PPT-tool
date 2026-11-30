@@ -11,12 +11,12 @@ from PIL import Image
 from ppt_agent.fonts import family_name
 from ppt_agent.layouts import FONT_NAME
 from ppt_agent.media import Illustration
-from ppt_agent.planner import ApiPlanner, Planner, PlanningError
+from ppt_agent.planner import ApiPlanner, Planner, PlanningError, ReplayPlanner
 from ppt_agent.themes import ThemeName
 
 from ppt_agent.editing import apply_patch
 from ppt_agent.pptx_io import _pending_output, build_deck, inspect_deck
-from ppt_agent.qa import LayoutError, check_generation
+from ppt_agent.qa import LayoutError, check_generation, fitting_font_sizes
 from ppt_agent.schemas import (
     Brief, CheckReport, DeckRepair, DeckSpec, EditScope, ObjectRef, Outline, Patch, PatchProposal, SetFont, VisualQuery,
 )
@@ -85,9 +85,13 @@ def generate_from_outline(
     selected_font = font_override
     if selected_font is None and template is None:
         selected_font = family_name(font_path, font_index) if font_path is not None else FONT_NAME
+    standard_pages = set()
+    font_sizes = {}
+    repairs = 0
     with _pending_output(output) as candidate:
-        for attempt in range(3):
-            build_deck(spec, sources, candidate, images=images, font_name=selected_font, template=template)
+        while True:
+            build_deck(spec, sources, candidate, images=images, font_name=selected_font, template=template,
+                       standard_pages=standard_pages, font_sizes=font_sizes)
             snapshot = inspect_deck(candidate)
             try:
                 if len(snapshot.slides) != len(outline.slides):
@@ -103,33 +107,53 @@ def generate_from_outline(
                 check_generation(snapshot, font_path, font_index)
                 return spec
             except LayoutError as exc:
-                if attempt == 2:
-                    raise
                 pages = {slide.slide_id: i for i, slide in enumerate(snapshot.slides, 1)}
                 affected = {pages[finding.slide_id] for finding in exc.findings}
-                repair = planner.ask(
-                    "repair_deck",
-                    "只修订列出的页面。保留布局和图表绑定，可压缩文字但保留关键结论及来源。"
-                    "返回修订后的完整页面定义。",
-                    {
-                        "pages": [{"page": i, "slide": spec.slides[i - 1].model_dump()}
-                                  for i in sorted(affected)],
-                        "findings": [dict(f.model_dump(), page=pages[f.slide_id]) for f in exc.findings],
-                    },
-                    DeckRepair,
-                )
-                used = set()
-                for revision in repair.revisions:
-                    if revision.page not in affected or revision.page in used:
-                        raise PlanningError("修订只能指向出现排版问题的页面，每页最多一次")
-                    previous = spec.slides[revision.page - 1]
-                    if (revision.slide.layout, revision.slide.chart, revision.slide.evidence) != (
-                        previous.layout, previous.chart, previous.evidence,
-                    ):
-                        raise PlanningError("排版修订改变了批准的布局、图表绑定或证据")
-                    used.add(revision.page)
-                    spec.slides[revision.page - 1] = revision.slide
-    raise RuntimeError("生成流程未返回结果")
+                if template is not None and affected - standard_pages:
+                    standard_pages.update(affected)
+                    continue
+                replay = isinstance(planner, ReplayPlanner)
+                if repairs < 2 and (not replay or planner.has_response("repair_deck")):
+                    repairs += 1
+                    repair = planner.ask(
+                        "repair_deck",
+                        "只修订列出的页面。保留标题、布局和图表绑定，可压缩文字但保留关键结论及来源。"
+                        "返回修订后的完整页面定义。",
+                        {"pages": [{"page": i, "slide": spec.slides[i - 1].model_dump()} for i in sorted(affected)],
+                         "findings": [dict(f.model_dump(), page=pages[f.slide_id]) for f in exc.findings]},
+                        DeckRepair,
+                    )
+                    changed = _apply_deck_repair(spec, repair, affected, replay=replay)
+                    if changed:
+                        font_sizes = {key: size for key, size in font_sizes.items() if key[0] not in changed}
+                        continue
+                sizes = fitting_font_sizes(snapshot, exc.findings, font_path, font_index)
+                if sizes:
+                    font_sizes.update(sizes)
+                    standard_pages.update(page for page, _ in sizes if template is not None)
+                    continue
+                failed = "、".join(str(page) for page in sorted(affected))
+                raise ValueError(f"第 {failed} 页的内容无法放入当前版式。可更换模板或精简大纲后重试。{exc}") from exc
+
+
+def _apply_deck_repair(spec, repair, affected, *, replay):
+    used = set()
+    changed = set()
+    for revision in repair.revisions:
+        if replay and revision.page not in affected:
+            continue
+        if revision.page not in affected or revision.page in used:
+            raise PlanningError("修订只能指向出现排版问题的页面，每页最多一次")
+        previous = spec.slides[revision.page - 1]
+        if (revision.slide.title, revision.slide.layout, revision.slide.chart, revision.slide.evidence) != (
+            previous.title, previous.layout, previous.chart, previous.evidence,
+        ):
+            raise PlanningError("排版修订改变了已确认的标题、布局、图表绑定或证据")
+        used.add(revision.page)
+        if revision.slide != previous:
+            spec.slides[revision.page - 1] = revision.slide
+            changed.add(revision.page)
+    return changed
 
 
 def propose_edit(

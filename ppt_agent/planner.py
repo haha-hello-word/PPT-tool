@@ -46,6 +46,9 @@ class ReplayPlanner:
             raise PlanningError("回放文件须按步骤提供响应列表")
         return cls(replay)
 
+    def has_response(self, step: str) -> bool:
+        return bool(self.responses.get(step))
+
     def ask[T: BaseModel](self, step: str, instructions: str, context: dict, schema: type[T]) -> T:
         available = self.responses.get(step, [])
         if not available:
@@ -121,8 +124,9 @@ class ApiPlanner:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = Request(
             self.base_url + "/chat/completions", data=body,
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+            headers={"Content-Type": "application/json"},
         )
+        request.add_unredirected_header("Authorization", f"Bearer {self.api_key}")
         try:
             with urlopen(request, timeout=self.timeout) as response:
                 raw = json.load(response)

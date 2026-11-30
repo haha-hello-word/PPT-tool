@@ -72,6 +72,36 @@ def _font_bytes(path: Path, modified_ns: int) -> bytes:
     return path.read_bytes()
 
 
+def _text_layout(text, font, width, size):
+    spacing = round(size * 1.2)
+    lines = [chunk for line in text.split("\n") for chunk in _wrap(line, font, width)]
+    height = (len(lines) - 1) * spacing + font.getbbox(lines[-1], anchor="lt")[3]
+    return lines, spacing, height, max(font.getlength(line) for line in lines)
+
+
+def fitting_font_sizes(snapshot, findings, font_path, font_index) -> dict[tuple[int, str], int]:
+    """Return smaller native font sizes for overflow, keeping the original text."""
+    if font_path is None:
+        return {}
+    overflow = {(item.slide_id, item.shape_id) for item in findings if item.code == "overflow"}
+    data = _font_bytes(font_path, font_path.stat().st_mtime_ns)
+    scale = 1280 / snapshot.width_emu
+    sizes = {}
+    for page, slide in enumerate(snapshot.slides, 1):
+        for shape in slide.shapes:
+            if (slide.slide_id, shape.shape_id) not in overflow:
+                continue
+            width, height = (round(value * scale) for value in shape.bounds_emu[2:])
+            for points in range(int(shape.font_size_pt) - 1, 8, -1):
+                size = max(1, round(points * EMU_PER_POINT * scale))
+                font = ImageFont.truetype(BytesIO(data), size, index=font_index)
+                _, _, used_height, used_width = _text_layout(shape.text, font, width, size)
+                if used_width <= width and used_height <= height:
+                    sizes[page, shape.name] = points
+                    break
+    return sizes
+
+
 def _preview(snapshot, slide_id, font_path, font_index):
     slide = next(slide for slide in snapshot.slides if slide.slide_id == slide_id)
     scale = 1280 / snapshot.width_emu
@@ -97,11 +127,8 @@ def _preview(snapshot, slide_id, font_path, font_index):
             continue
         size = max(1, round(shape.font_size_pt * EMU_PER_POINT * scale))
         font = scaled_font(size)
-        spacing = round(size * 1.2)
-        lines = [chunk for line in shape.text.split("\n") for chunk in _wrap(line, font, width)]
-        last_box = draw.textbbox((0, 0), lines[-1], font=font, anchor="lt")
-        required_height = (len(lines) - 1) * spacing + last_box[3]
-        excess = max(required_height - height, *(font.getlength(line) - width for line in lines))
+        lines, spacing, required_height, required_width = _text_layout(shape.text, font, width, size)
+        excess = max(required_height - height, required_width - width)
         if excess > 0:
             overflow[shape.shape_id] = excess
         for index, line in enumerate(lines):

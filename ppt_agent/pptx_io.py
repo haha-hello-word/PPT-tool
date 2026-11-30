@@ -39,18 +39,18 @@ def set_run_family(run, family: str) -> None:
     east_asian.set("typeface", family)
 
 
-def _add_text(slide, item: layouts.TextBox, font_name: str | None, *, placeholder=None):
+def _add_text(slide, item: layouts.TextBox, font_name: str | None, *, placeholder=None, standard_spacing=False):
     shape = placeholder if placeholder is not None else slide.shapes.add_textbox(*item.position)
     shape.name = item.name
     frame = shape.text_frame
     frame.clear()
     frame.word_wrap = True
-    if placeholder is None:
+    if placeholder is None or standard_spacing:
         frame.margin_left = frame.margin_right = frame.margin_top = frame.margin_bottom = 0
 
     for index, line in enumerate(item.text.split("\n")):
         paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
-        if placeholder is None:
+        if placeholder is None or standard_spacing:
             paragraph.line_spacing = 1.2
             paragraph.space_before = paragraph.space_after = Pt(0)
         run = paragraph.add_run()
@@ -113,7 +113,8 @@ def _add_illustration(
 def build_deck(
     spec: DeckSpec, sources: SourceIndex, output: Path, *,
     images: dict[int, Illustration] | None = None, font_name: str | None = layouts.FONT_NAME,
-    template: bytes | None = None,
+    template: bytes | None = None, standard_pages: set[int] | None = None,
+    font_sizes: dict[tuple[int, str], int] | None = None,
 ) -> Path:
     if output.suffix.lower() != ".pptx":
         raise ValueError("输出文件必须使用 .pptx 扩展名")
@@ -133,6 +134,8 @@ def build_deck(
         )
     theme = THEMES[spec.theme]
     images = images or {}
+    font_sizes = font_sizes or {}
+    standard_pages = standard_pages or set()
     for page, slide_spec in enumerate(spec.slides, 1):
         artwork = images.get(page)
         for reference in slide_spec.evidence:
@@ -140,6 +143,7 @@ def build_deck(
         has_picture = artwork is not None
         slide_layout = select_layout(deck, slide_spec.layout, has_picture) if template is not None else deck.slide_layouts[6]
         slide = deck.slides.add_slide(slide_layout)
+        standard = page in standard_pages
         items = [item for item in layouts.text_boxes(slide_spec, theme, has_picture) if item.text]
         chart_position = scale_bounds(layouts.chart_box(theme, has_picture))
         if template is None:
@@ -149,15 +153,21 @@ def build_deck(
             ink = None
             slots = [(item, None) for item in items]
         else:
-            if slide_spec.chart and not has_picture:
+            if slide_spec.chart and not has_picture and not standard:
                 chart_position = _native_chart_position(slide, deck) or chart_position
             parked = [chart_position] if slide_spec.chart else []
             if has_picture:
                 parked += [scale_bounds(layouts.artwork_box(slide_spec, theme)), scale_bounds(layouts.credit_box(slide_spec, theme))]
             ink = _template_ink(slide)
-            slots = _place_template_items(slide, items, parked, scale_bounds, deck, ink)
+            slots = _place_template_items(slide, items, parked, scale_bounds, deck, ink, standard=standard)
+            used = {shape.shape_id for _, shape in slots if shape is not None}
+            for shape in list(slide.placeholders):
+                if shape.shape_id not in used:
+                    shape.element.getparent().remove(shape.element)
         for item, placeholder in slots:
-            _add_text(slide, item, font_name, placeholder=placeholder)
+            if (page, item.name) in font_sizes:
+                item = replace(item, font_size=font_sizes[page, item.name])
+            _add_text(slide, item, font_name, placeholder=placeholder, standard_spacing=standard)
         if slide_spec.chart:
             _add_chart(slide, read_series(sources, slide_spec.chart), theme, has_picture, font_name,
                        position=chart_position, use_native_theme=template is not None)
@@ -208,7 +218,7 @@ def _native_chart_position(slide, deck):
     return None
 
 
-def _place_template_items(slide, items, parked, scale, deck, ink):
+def _place_template_items(slide, items, parked, scale, deck, ink, *, standard=False):
     """Fill compatible native placeholders, falling back to a safe content rectangle."""
     body = sorted(
         (shape for shape in slide.placeholders if shape.placeholder_format.type in BODY_TYPES),
@@ -230,7 +240,7 @@ def _place_template_items(slide, items, parked, scale, deck, ink):
             bounds = shape.left, shape.top, shape.width, shape.height
             left, top, width, height = bounds
             others = parked + chosen[:index] + chosen[index + 1:]
-            if (0 <= left and 0 <= top and width > 0 and height > 0 and left + width <= deck.slide_width
+            if (not standard and 0 <= left and 0 <= top and width > 0 and height > 0 and left + width <= deck.slide_width
                 and top + height <= deck.slide_height and not any(intersects(bounds, other) for other in others)):
                 chosen[index] = bounds
                 placements.append((item, shape))

@@ -192,3 +192,108 @@ def test_workbench_template_font_and_save_into_existing_directory(tmp_path, monk
         assert str(app.store.root) in app.status.get()
     finally:
         app.close()
+
+
+def test_modes_scan_template_folder_and_clear_api_configuration(tmp_path, monkeypatch):
+    from tkinter import ttk
+    from pptx import Presentation
+    from ppt_agent.app import OFFLINE, ONLINE
+    from ppt_agent.planner import ApiPlanner, ReplayPlanner
+    from ppt_agent.schemas import Outline, OutlineItem
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    folder = tmp_path / "模板工作区"
+    folder.mkdir()
+    template = folder / "第一PPT模板 (1).PPTX"
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[0])
+    slide.shapes.title.text = "PowerPoint 材料正文"
+    deck.save(template)
+    monkeypatch.setenv("PPT_AGENT_TEMPLATE_DIR", str(tmp_path / "default"))
+    monkeypatch.setenv("PPT_AGENT_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "not-automatically-restored")
+    monkeypatch.setattr("ppt_agent.app.discover_font", lambda: None)
+    monkeypatch.setattr("ppt_agent.dialogs.filedialog.askdirectory", lambda **kwargs: str(folder))
+    app = Workbench(root)
+    monkeypatch.setattr(app, "_error", lambda exc: pytest.fail(str(exc)))
+
+    def descend(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from descend(child)
+
+    def dialog():
+        return next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+
+    def button(window, title):
+        return next(child for child in descend(window) if isinstance(child, ttk.Button) and child["text"] == title)
+
+    try:
+        assert app.mode.get() == OFFLINE and app.demo_button.winfo_manager()
+        assert not app.vision_button.winfo_manager() and app.generate_button.instate(["disabled"])
+        app.demo_button.invoke()
+        app.plan_button.invoke()
+        _wait(app)
+        app.open_templates()
+        _wait(app)
+        window = dialog()
+        assert not any(isinstance(child, ttk.Checkbutton) for child in descend(window))
+        button(window, "选择模板工作区…").invoke()
+        _wait(app)
+        matches = next(child for child in descend(window) if isinstance(child, tk.Listbox))
+        assert "第一PPT模板 (1)" in matches.get(0)
+        matches.selection_set(0)
+        button(window, "采用所选模板").invoke()
+        assert app.selected_template[0] == folder
+        app.generate_button.invoke()
+        _wait(app)
+        assert len(inspect_deck(app.draft).slides) == 6
+        app.open_images()
+        window = dialog()
+        assert not button(window, "搜索 Commons").master.winfo_manager()
+        window.destroy()
+
+        app.model_settings.invoke()
+        window = dialog()
+        button(window, "从环境变量载入").invoke()
+        assert app.mode.get() == ONLINE and isinstance(app._planner(), ApiPlanner)
+        assert app.vision_button.winfo_manager() and not app.demo_button.winfo_manager()
+        assert app.outline is None and app.generate_button.instate(["disabled"])
+
+        def outline_only(self, step, instructions, context, schema):
+            assert step == "outline" and schema is Outline
+            assert any(row["text"] == "PowerPoint 材料正文" for row in context["sources"][0]["lines"])
+            return Outline(slides=[OutlineItem(title=f"小节 {i}", message="概要") for i in range(6)])
+
+        monkeypatch.setattr(ApiPlanner, "ask", outline_only)
+        app._set_materials([template])
+        app.plan_button.invoke()
+        _wait(app)
+        assert not app.generate_button.instate(["disabled"])
+        app.open_images()
+        window = dialog()
+        assert button(window, "搜索 Commons").master.winfo_manager()
+        assert button(window, "按大纲推荐并搜索").winfo_manager()
+        window.destroy()
+        app.open_templates()
+        _wait(app)
+        window = dialog()
+        assert any(isinstance(child, ttk.Checkbutton) for child in descend(window))
+        window.destroy()
+
+        app.model_settings.invoke()
+        window = dialog()
+        key_entry = next(child for child in descend(window) if isinstance(child, ttk.Entry) and child["show"] == "*")
+        assert key_entry.get() == ""
+        button(window, "清除 API 配置").invoke()
+        assert app.mode.get() == OFFLINE and app.online_planner is None and app.outline is None
+        assert isinstance(app._planner(), ReplayPlanner)
+        app.mode.set(ONLINE)
+        assert app.plan_button.instate(["disabled"])
+        with pytest.raises(ValueError, match="应用在线 API 配置"):
+            app._planner()
+    finally:
+        app.close()
