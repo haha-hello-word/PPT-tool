@@ -35,7 +35,7 @@ ONLINE = "在线模型"
 class Workbench:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("PPT Agent 0.4")
+        root.title("PPT Agent 0.4.1")
         root.geometry("1350x800")
         root.minsize(980, 680)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -54,6 +54,7 @@ class Workbench:
         self.mode = tk.StringVar(value=OFFLINE)
         self._active_mode = OFFLINE
         self.mode_note = tk.StringVar()
+        self.api_notice = tk.StringVar()
         self.replay_file = tk.StringVar(value=str(FIXTURES / "agent_replay.json"))
         selected_font = discover_font()
         self.font_path = tk.StringVar(value=str(selected_font[0]) if selected_font else "")
@@ -94,6 +95,7 @@ class Workbench:
         style.configure("Primary.TButton", foreground="white", background="#225786", padding=(8, 5))
         style.map("Primary.TButton", background=[("active", "#174674")])
         style.configure("TButton", padding=(6, 4))
+        style.configure("ApiNotice.TLabel", background="#e3f5ea", foreground="#155838", padding=(10, 6))
 
     def _build(self):
         toolbar = ttk.Frame(self.root, padding=10)
@@ -109,12 +111,17 @@ class Workbench:
         self.replay_button = ttk.Button(self.mode_actions, text="回放文件…", command=self.choose_replay)
         self.clear_model_button = ttk.Button(self.mode_actions, text="清除 API", command=self.clear_online_model)
         ttk.Button(toolbar, text="Agent 能力", command=self.show_capabilities).pack(side="left", padx=4)
+        self.example_button = ttk.Button(toolbar, text="一键示例", command=self.run_example)
+        self.example_button.pack(side="left")
         ttk.Button(toolbar, textvariable=self.font_label, command=self.choose_font).pack(side="left", padx=6)
         ttk.Button(toolbar, text="选择材料", command=self.choose_materials).pack(side="left", padx=(12, 4))
         ttk.Label(toolbar, textvariable=self.materials, width=38).pack(side="left")
 
+        self.api_banner = ttk.Label(self.root, textvariable=self.api_notice, style="ApiNotice.TLabel")
+
         panes = ttk.Panedwindow(self.root, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=10)
+        self.panes = panes
         self.tabs = ttk.Notebook(panes)
         panes.add(self.tabs, weight=0)
         self.generation = ttk.Frame(self.tabs, padding=10)
@@ -250,20 +257,19 @@ class Workbench:
         self._sync_controls()
         self.status.set(label)
         future = self.executor.submit(work)
+        self.root.after(65, self._poll, future, done)
 
-        def poll():
-            if not future.done():
-                self.root.after(65, poll)
-                return
-            self.busy = False
-            try:
-                done(future.result())
-            except Exception as exc:
-                self._error(exc)
-            finally:
-                self._sync_controls()
-
-        self.root.after(65, poll)
+    def _poll(self, future, done):
+        if not future.done():
+            self.root.after(65, self._poll, future, done)
+            return
+        self.busy = False
+        try:
+            done(future.result())
+        except Exception as exc:
+            self._error(exc)
+        finally:
+            self._sync_controls()
 
     @property
     def is_online(self):
@@ -292,7 +298,7 @@ class Workbench:
             self.demo_button.pack_forget()
             self.clear_model_button.pack(side="left")
             self.vision_button.pack(anchor="w", pady=2)
-            self.mode_note.set(f"当前模型为 {self.online_planner.model}。可使用自己的材料。" if self.online_ready
+            self.mode_note.set("在线模式可使用自己的材料。" if self.online_ready
                                else "请在「模型设置…」配置 API，再用自己的材料生成。")
         else:
             self.clear_model_button.pack_forget()
@@ -300,11 +306,16 @@ class Workbench:
             self.replay_button.pack(side="left")
             self.demo_button.pack(fill="x", pady=2)
             self.mode_note.set("离线回放使用演示材料或自己的回放文件。")
+        if self.online_ready:
+            self.api_banner.pack(fill="x", padx=10, pady=(0, 8), before=self.panes)
+        else:
+            self.api_banner.pack_forget()
         ready = not self.busy and (not self.is_online or self.online_ready)
         for widget, enabled in (
             (self.mode_picker, not self.busy), (self.model_settings, not self.busy),
             (self.clear_model_button, not self.busy and self.online_ready),
             (self.demo_button, not self.busy), (self.replay_button, not self.busy),
+            (self.example_button, not self.busy),
             (self.vision_button, not self.busy and self.online_ready), (self.plan_button, ready),
             (self.generate_button, ready and self.outline is not None), (self.edit_button, ready and self.store is not None),
         ):
@@ -312,6 +323,7 @@ class Workbench:
 
     def set_online_model(self, planner: ApiPlanner):
         self.online_planner = planner
+        self.api_notice.set(f"API 配置已应用 · {planner.model} · 首次生成时连接服务")
         self._invalidate_outline()
         self.read_pictures.set(False)
         self.mode.set(ONLINE)
@@ -321,6 +333,7 @@ class Workbench:
         if self.busy:
             return
         self.online_planner = None
+        self.api_notice.set("")
         self.read_pictures.set(False)
         self._invalidate_outline()
         self.mode.set(OFFLINE)
@@ -340,6 +353,7 @@ class Workbench:
         if future:
             self.font_override = family
         self.font_label.set(f"字体：{family[:15]}" + ("…" if len(family) > 15 else ""))
+        choice = choice or discover_font()
         if choice:
             path, index = choice
             self.font_path.set(str(path))
@@ -426,6 +440,15 @@ class Workbench:
         self.brief_vars["slide_count"].set("6")
         self._set_materials([FIXTURES / "notes.md", FIXTURES / "survey_v1.csv"])
 
+    def run_example(self):
+        if self.busy:
+            return
+        # An independent workbench keeps existing materials, drafts, and project history available.
+        example = Workbench(tk.Toplevel(self.root)) if self.paths or self.store or self.draft else self
+        example.load_demo()
+        example.set_theme("蓝色科技", "")
+        example.plan(on_ready=lambda: example.generate(example=True))
+
     def _planner(self):
         if not self.is_online:
             return ReplayPlanner.load(Path(self.replay_file.get()))
@@ -485,7 +508,7 @@ class Workbench:
             "模型：DeepSeek 或兼容 API。选择在线模型才会向该服务发送文本摘录。"
         ), parent=self.root)
 
-    def plan(self):
+    def plan(self, *, on_ready=None):
         if self.busy:
             return
         try:
@@ -533,10 +556,12 @@ class Workbench:
                 lines.append("材料待补\n" + "\n".join(outline.missing))
             self._text(self.outline_view, "\n\n".join(lines))
             self.status.set("大纲待确认")
+            if on_ready is not None:
+                on_ready()
 
         self._submit("正在检索材料并规划大纲…", work, done)
 
-    def generate(self):
+    def generate(self, *, example=False):
         if self.busy:
             return
         if self.outline is None:
@@ -559,11 +584,13 @@ class Workbench:
             self.draft = output
             self._display(None, snapshot)
             verdict = ("已通过当前字体下的排版检查。" if font["font_path"] else
-                       "未找到可用的本地字体，已完成结构检查。可翻页查看文字，或选择字体以显示图形预览。")
+                       "已完成结构检查。当前预览显示图片和背景，可选择本地字体查看完整文字排版。")
             if selected_template:
-                verdict = f"已应用本地模板 {selected_template[1].name}。母版图形在 PowerPoint 中复核。 " + verdict
+                verdict = f"已应用本地模板 {selected_template[1].name} 的版式与可复用装饰。 " + verdict
+            if example:
+                verdict = "示例已生成。第 4 页是用随包 CSV 生成的柱状图。可用「页面总览」浏览，再点击「直接导出 PPTX…」。\n\n" + verdict
             self._text(self.report, verdict + f" 共 {len(snapshot.slides)} 页。用「上一页」「下一页」或「页面总览」浏览。")
-            self.status.set("生成候选等待确认")
+            self.status.set("一键示例已生成" if example else "生成候选等待确认")
 
         def work():
             template = TemplateLibrary(selected_template[0]).read(selected_template[1]) if selected_template else None
@@ -667,16 +694,15 @@ class Workbench:
                 continue
             try:
                 page = snapshot.slides[index]
-                if settings["font_path"] is None:
-                    lines = [s.text for s in page.shapes if s.text]
-                    label.configure(image="", text="\n".join(lines)[:340], wraplength=max(160, label.winfo_width() - 12))
-                    continue
                 preview, _ = make_preview(snapshot, page.slide_id, **settings)
                 width = label.winfo_width()
                 preview.thumbnail((max(1, width - 8) if width > 1 else 360, 236))
                 image = ImageTk.PhotoImage(preview)
                 self.images.append(image)
-                label.configure(image=image, text="")
+                lines = [s.text for s in page.shapes if s.text] if settings["font_path"] is None else []
+                color = "#ffffff" if sum(preview.getpixel((preview.width // 2, preview.height // 2))) < 350 else "#172840"
+                label.configure(image=image, compound="center", foreground=color, text="\n".join(lines)[:340],
+                                wraplength=max(160, label.winfo_width() - 12))
             except (OSError, ValueError) as exc:
                 label.configure(image="", text=f"预览不可用\n{exc}")
 
@@ -721,14 +747,13 @@ class Workbench:
         for page, slide in enumerate(snapshot.slides):
             title = next((shape.text for shape in slide.shapes if shape.name == "title" and shape.text), "幻灯片")
             image = None
-            if settings["font_path"]:
-                try:
-                    raster, _ = make_preview(snapshot, slide.slide_id, **settings)
-                    raster.thumbnail((210, 120))
-                    image = ImageTk.PhotoImage(raster)
-                    photos.append(image)
-                except (OSError, ValueError):
-                    pass
+            try:
+                raster, _ = make_preview(snapshot, slide.slide_id, **settings)
+                raster.thumbnail((210, 120))
+                image = ImageTk.PhotoImage(raster)
+                photos.append(image)
+            except (OSError, ValueError):
+                pass
             ttk.Button(container, text=f"{page + 1}. {title[:21]}", image=image, compound="top",
                        command=lambda i=page: jump(i)).grid(row=page // 3, column=page % 3, padx=4, pady=4, sticky="nsew")
         window.preview_images = photos

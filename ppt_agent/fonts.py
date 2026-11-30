@@ -79,6 +79,17 @@ def locate_family(family: str) -> tuple[Path, int] | None:
         import winreg
 
         system = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+        filenames = {
+            "黑体": "simhei.ttf", "simhei": "simhei.ttf", "宋体": "simsun.ttc", "simsun": "simsun.ttc",
+            "微软雅黑": "msyh.ttc", "microsoft yahei": "msyh.ttc", "等线": "Deng.ttf", "dengxian": "Deng.ttf",
+        }
+        if name in filenames:
+            path = system / filenames[name]
+            if path.is_file():
+                try:
+                    return path, select_index(path)
+                except ValueError:
+                    pass
         user = Path(os.environ.get("LOCALAPPDATA", ".")) / "Microsoft" / "Windows" / "Fonts"
         registry = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
         for hive, folder in ((winreg.HKEY_CURRENT_USER, user), (winreg.HKEY_LOCAL_MACHINE, system)):

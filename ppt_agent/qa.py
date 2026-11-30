@@ -9,6 +9,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from ppt_agent.layouts import BACKGROUND
 from ppt_agent.schemas import GEOMETRY_FIELDS, Change, ChartSeries, CheckReport, DeckSnapshot, Finding
+from ppt_agent.template_design import ART_PREFIX
+from ppt_agent.template_preview import ArtLayer
 
 EMU_PER_POINT = 12_700
 
@@ -60,7 +62,7 @@ def _draw_chart(draw, series: ChartSeries, bounds: tuple[int, ...], font, color)
 
 
 def make_preview(
-    snapshot: DeckSnapshot, slide_id: int, font_path: Path, *, font_index: int = 0,
+    snapshot: DeckSnapshot, slide_id: int, font_path: Path | None, *, font_index: int = 0,
 ) -> tuple[Image.Image, list[int]]:
     """Return an approximate image and the IDs of text boxes with measured overflow."""
     image, overflow = _preview(snapshot, slide_id, font_path, font_index)
@@ -102,20 +104,59 @@ def fitting_font_sizes(snapshot, findings, font_path, font_index) -> dict[tuple[
     return sizes
 
 
+def _paint_art(image, art, scale):
+    x, y, width, height = (round(value * scale) for value in art.bounds)
+    left, top = max(0, x), max(0, y)
+    right, bottom = min(image.width, x + width), min(image.height, y + height)
+    if left >= right or top >= bottom:
+        return
+    if art.pixels:
+        try:
+            with Image.open(BytesIO(art.pixels)) as raw:
+                raster = raw.convert("RGBA")
+                a, b, c, d = art.crop
+                a, b, c, d = max(0, a), max(0, b), max(0, c), max(0, d)
+                if a + c >= 1 or b + d >= 1:
+                    return
+                source_x, source_y = a * raster.width, b * raster.height
+                step_x, step_y = (1 - a - c) * raster.width / width, (1 - b - d) * raster.height / height
+                visible = raster.transform((right - left, bottom - top), Image.Transform.EXTENT, (
+                    source_x + (left - x) * step_x, source_y + (top - y) * step_y,
+                    source_x + (right - x) * step_x, source_y + (bottom - y) * step_y,
+                ), Image.Resampling.BICUBIC)
+                image.paste(visible, (left, top), visible)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return
+    elif art.color:
+        draw = ImageDraw.Draw(image)
+        if art.ellipse:
+            draw.ellipse((x, y, x + width - 1, y + height - 1), fill=art.color)
+        else:
+            draw.rectangle((left, top, right - 1, bottom - 1), fill=art.color)
+
+
 def _preview(snapshot, slide_id, font_path, font_index):
     slide = next(slide for slide in snapshot.slides if slide.slide_id == slide_id)
     scale = 1280 / snapshot.width_emu
     image = Image.new("RGB", (1280, round(snapshot.height_emu * scale)), slide.background or BACKGROUND)
+    if slide._background_image:
+        _paint_art(image, ArtLayer((0, 0, snapshot.width_emu, snapshot.height_emu), slide._background_image), scale)
+    for art in slide._master_art:
+        _paint_art(image, art, scale)
     draw = ImageDraw.Draw(image)
     overflow = {}
-    font_data = _font_bytes(font_path, font_path.stat().st_mtime_ns)
+    font_data = _font_bytes(font_path, font_path.stat().st_mtime_ns) if font_path is not None else None
 
     def scaled_font(size):
         return ImageFont.truetype(BytesIO(font_data), size, index=font_index)
 
     for shape in slide.shapes:
+        if shape.shape_id in slide._slide_art:
+            for art in slide._slide_art[shape.shape_id]:
+                _paint_art(image, art, scale)
+            continue
         left, top, width, height = (round(value * scale) for value in shape.bounds_emu)
-        if shape.chart_series:
+        if shape.chart_series and font_data is not None:
             font = scaled_font(16)
             _draw_chart(draw, shape.chart_series, (left, top, width, height), font, shape.color)
         if shape.image_sha256 and width > 0 and height > 0:
@@ -123,7 +164,7 @@ def _preview(snapshot, slide_id, font_path, font_index):
                 raster = asset.convert("RGBA")
                 raster.thumbnail((min(width, 1280), min(height, image.height)), Image.Resampling.LANCZOS)
                 image.paste(raster, (left + (width - raster.width) // 2, top + (height - raster.height) // 2), raster)
-        if shape.kind != "text" or not shape.text or shape.font_size_pt is None:
+        if font_data is None or shape.kind != "text" or not shape.text or shape.font_size_pt is None:
             continue
         size = max(1, round(shape.font_size_pt * EMU_PER_POINT * scale))
         font = scaled_font(size)
@@ -235,7 +276,8 @@ def _text_findings(after, slide_ids, font_path, font_index, before=None):
 def _overlap_areas(snapshot: DeckSnapshot) -> dict[tuple[int, int, int], int]:
     areas = {}
     for slide in snapshot.slides:
-        items = [shape for shape in slide.shapes if shape.text or shape.chart_series or shape.image_sha256]
+        items = [shape for shape in slide.shapes if not shape.name.startswith(ART_PREFIX)
+                 and (shape.text or shape.chart_series or shape.image_sha256)]
         for first, second in combinations(sorted(items, key=lambda shape: shape.shape_id), 2):
             x, y, width, height = first.bounds_emu
             a, b, other_width, other_height = second.bounds_emu
@@ -252,6 +294,8 @@ def check_generation(snapshot: DeckSnapshot, font_path: Path | None, font_index:
     ) if font_path is not None else []
     for slide in snapshot.slides:
         for shape in slide.shapes:
+            if shape.name.startswith(ART_PREFIX):
+                continue
             excess = max(_outside(shape.bounds_emu, snapshot))
             if excess > 0:
                 findings.append(Finding(

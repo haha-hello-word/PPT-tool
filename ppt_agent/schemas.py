@@ -94,6 +94,9 @@ class SlideSnapshot(Contract):
     slide_id: int
     shapes: list[ShapeSnapshot]
     background: RGB | None = None
+    _background_image: bytes | None = PrivateAttr(default=None)
+    _master_art: list = PrivateAttr(default_factory=list)
+    _slide_art: dict[int, list] = PrivateAttr(default_factory=dict)
 
 
 class DeckSnapshot(Contract):

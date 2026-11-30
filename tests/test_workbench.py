@@ -260,6 +260,8 @@ def test_modes_scan_template_folder_and_clear_api_configuration(tmp_path, monkey
         window = dialog()
         button(window, "从环境变量载入").invoke()
         assert app.mode.get() == ONLINE and isinstance(app._planner(), ApiPlanner)
+        assert app.api_banner.winfo_manager() and "API 配置已应用" in app.api_notice.get()
+        assert "not-automatically-restored" not in app.api_notice.get()
         assert app.vision_button.winfo_manager() and not app.demo_button.winfo_manager()
         assert app.outline is None and app.generate_button.instate(["disabled"])
 
@@ -290,10 +292,37 @@ def test_modes_scan_template_folder_and_clear_api_configuration(tmp_path, monkey
         assert key_entry.get() == ""
         button(window, "清除 API 配置").invoke()
         assert app.mode.get() == OFFLINE and app.online_planner is None and app.outline is None
+        assert not app.api_banner.winfo_manager()
         assert isinstance(app._planner(), ReplayPlanner)
         app.mode.set(ONLINE)
         assert app.plan_button.instate(["disabled"])
         with pytest.raises(ValueError, match="应用在线 API 配置"):
             app._planner()
+    finally:
+        app.close()
+
+
+def test_one_click_example_generates_offline_candidate_with_export_guidance(monkeypatch):
+    from ppt_agent.mcp_tools import ToolError
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    monkeypatch.setattr("ppt_agent.app.discover_font", lambda: None)
+
+    def no_tools(_):
+        raise ToolError("使用本地后备路径")
+
+    monkeypatch.setattr("ppt_agent.app.call_tools", no_tools)
+    app = Workbench(root)
+    monkeypatch.setattr(app, "_error", lambda exc: pytest.fail(str(exc)))
+    try:
+        app.example_button.invoke()
+        _wait(app)
+        assert app.status.get() == "一键示例已生成"
+        assert len(app.after.slides) == 6 and app.images
+        assert "直接导出 PPTX" in app.report.get("1.0", "end")
+        assert app.after.slides[3].shapes[-1].chart_series.values == [12, 9, 6]
     finally:
         app.close()

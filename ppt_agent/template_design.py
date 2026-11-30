@@ -1,0 +1,190 @@
+"""Reuse the visual parts of a reference slide while replacing sample content."""
+
+from copy import deepcopy
+from itertools import product
+
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+from pptx.oxml.ns import qn
+from pptx.oxml.xmlchemy import OxmlElement
+
+ART_PREFIX = "模板装饰 · "
+GRAPHICS = {qn(f"p:{name}") for name in ("sp", "pic", "grpSp", "cxnSp")}
+RELATIONSHIP_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+
+def _bounds(shape):
+    return shape.left, shape.top, shape.width, shape.height
+
+
+def _has_area(shape):
+    return all(value is not None for value in _bounds(shape)) and shape.width > 0 and shape.height > 0
+
+
+def _text_slots(slide, deck):
+    return [
+        shape for shape in slide.shapes
+        if shape.has_text_frame and shape.text.strip() and _has_area(shape)
+        and shape.width >= deck.slide_width * .15 and shape.height >= deck.slide_height * .035
+    ]
+
+
+def reference_slide(examples, deck, page, role):
+    if not examples:
+        return None
+    if role == "cover" or len(examples) == 1:
+        return examples[0]
+    candidates = examples[1:]
+
+    def score(slide):
+        slots = _text_slots(slide, deck)
+        if role == "column_chart":
+            return int(any(shape.has_chart for shape in slide.shapes)) * 5 + int(bool(slots))
+        if role == "two_columns":
+            starts = sorted(shape.left for shape in slots)
+            columns = len(starts) >= 3 and starts[-1] - starts[0] > deck.slide_width * .28
+            return 4 * columns + min(len(slots), 3)
+        return min(len(slots), 2) + 2 * int(not any(shape.has_chart for shape in slide.shapes))
+
+    best = max(map(score, candidates))
+    matching = [slide for slide in candidates if score(slide) == best]
+    return matching[(page - 2) % len(matching)]
+
+
+def copy_image_links(element, source, target):
+    """The copied XML may use only embedded (or already packaged) image relationships."""
+    for node in list(element.iter()):
+        if node.tag in {qn("a:hlinkClick"), qn("a:hlinkMouseOver")}:
+            node.getparent().remove(node)
+            continue
+        for attribute, value in list(node.attrib.items()):
+            if not attribute.startswith(RELATIONSHIP_NS):
+                continue
+            relation = source.part.rels.get(value)
+            if relation is not None and relation.reltype == RT.IMAGE and not relation.is_external:
+                node.set(attribute, target.part.relate_to(relation.target_part, RT.IMAGE))
+            else:
+                del node.attrib[attribute]
+
+
+def _append_shape(target, element, *, art=False):
+    next_id = target.shapes._next_shape_id
+    for offset, props in enumerate(element.xpath(".//p:cNvPr")):
+        props.set("id", str(next_id + offset))
+    if art:
+        props = element.xpath("./*/p:cNvPr")[0]
+        props.set("name", ART_PREFIX + (props.get("name") or "图形"))
+    target.shapes._spTree.insert_element_before(element, "p:extLst")
+    return target.shapes[-1]
+
+
+def _clean_graphic(element):
+    if element.tag not in GRAPHICS or element.xpath("./*/p:nvPr/p:ph"):
+        return False
+    if element.tag == qn("p:grpSp"):
+        keep = False
+        for child in list(element):
+            if child.tag in {qn("p:nvGrpSpPr"), qn("p:grpSpPr")}:
+                continue
+            if _clean_graphic(child):
+                keep = True
+            else:
+                element.remove(child)
+        return keep
+    if element.tag == qn("p:pic") and not element.xpath(".//a:blip[@r:embed]"):
+        return False
+    for text in element.xpath("./p:txBody"):
+        textbox = element.xpath('./p:nvSpPr/p:cNvSpPr[@txBox="1"]')
+        if textbox and not element.xpath("./p:spPr/a:solidFill | ./p:spPr/a:gradFill | ./p:spPr/a:blipFill | ./p:spPr/a:ln"):
+            return False
+        # Keep an empty body for native text-capable shapes.
+        for paragraph in text.xpath("./a:p"):
+            text.remove(paragraph)
+        text.append(OxmlElement("a:p"))
+    return True
+
+
+def apply_visuals(reference, target, selected_slots):
+    if reference is None:
+        return
+    for name in ("showMasterSp",):
+        value = reference.element.get(name)
+        if value is not None:
+            target.element.set(name, value)
+    for path, container, before in (
+        ("./p:cSld/p:bg", target.element.cSld, "p:spTree"),
+        ("./p:clrMapOvr", target.element, "p:transition"),
+    ):
+        for original in reference.element.xpath(path):
+            copied = deepcopy(original)
+            copy_image_links(copied, reference, target)
+            existing = container.find(original.tag)
+            if existing is not None:
+                container.replace(existing, copied)
+            else:
+                container.insert_element_before(copied, before, "p:timing", "p:extLst")
+    for shape in reference.shapes:
+        if shape.shape_id in selected_slots:
+            continue
+        copied = deepcopy(shape.element)
+        if _clean_graphic(copied):
+            copy_image_links(copied, reference, target)
+            _append_shape(target, copied, art=True)
+
+
+def match_slots(reference, deck, items, defaults, parked):
+    """Choose a compatible combination of sample and fallback rectangles."""
+    options = _text_slots(reference, deck)
+    if not options:
+        return [None] * len(items)
+    title = reference.shapes.title
+    if title is None or all(shape.shape_id != title.shape_id for shape in options):
+        title = min(options, key=lambda shape: (shape.top, -shape.width))
+    body = [shape for shape in options if shape.shape_id != title.shape_id]
+    body.sort(key=lambda shape: (shape.left, shape.top) if len(items) == 3 else (shape.top, shape.left))
+    picks = [title if item.name == "title" else (body.pop(0) if body else None) for item in items]
+
+    def overlaps(first, second):
+        x, y, width, height = first
+        a, b, other_width, other_height = second
+        return x < a + other_width and a < x + width and y < b + other_height and b < y + height
+
+    choices = []
+    for use in product(*[(True, False) if shape is not None else (False,) for shape in picks]):
+        if not any(use):
+            continue
+        boxes = [_bounds(shape) if take else default for shape, take, default in zip(picks, use, defaults)]
+        if any(
+            x < 0 or y < 0 or x + width > deck.slide_width or y + height > deck.slide_height
+            for x, y, width, height in boxes
+        ):
+            continue
+        if any(overlaps(box, other) for i, box in enumerate(boxes) for other in boxes[i + 1:] + parked):
+            continue
+        choices.append(use)
+    if not choices:
+        return [None] * len(items)
+    use = max(choices, key=lambda flags: (sum(flags), flags[0]))
+    return [shape if keep else None for shape, keep in zip(picks, use)]
+
+
+def reuse_text_shape(target, reference, shape):
+    copied = deepcopy(shape.element)
+    copy_image_links(copied, reference, target)
+    if shape.is_placeholder:
+        # Replace the auto-added instance of the same layout placeholder.
+        existing = next(
+            (slot for slot in target.placeholders if slot.placeholder_format.idx == shape.placeholder_format.idx), None,
+        )
+        if existing is not None:
+            existing.element.getparent().remove(existing.element)
+    return _append_shape(target, copied)
+
+
+def sample_run(shape):
+    for paragraph in shape.text_frame.paragraphs:
+        for run in paragraph.runs:
+            if run.text.strip():
+                return paragraph._p.pPr, run._r.rPr
+    return None, None
+
+

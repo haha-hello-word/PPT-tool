@@ -1,6 +1,7 @@
 """Write native PowerPoint objects and inspect the saved deck."""
 
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
@@ -19,10 +20,14 @@ from pptx.oxml.ns import qn
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Pt
 
-from PIL import Image
+from PIL import Image, ImageStat
 
 from ppt_agent import layouts
 from ppt_agent.media import Illustration
+from ppt_agent.template_design import (
+    ART_PREFIX, apply_visuals, copy_image_links, match_slots, reference_slide, reuse_text_shape, sample_run,
+)
+from ppt_agent.template_preview import background_design, shape_art, theme_palette
 from ppt_agent.themes import THEMES
 from ppt_agent.templates import BODY_TYPES, clear_example_slides, open_template, select_layout
 from ppt_agent.schemas import ChartSeries, DeckSnapshot, DeckSpec, ShapeSnapshot, SlideSnapshot
@@ -39,25 +44,42 @@ def set_run_family(run, family: str) -> None:
     east_asian.set("typeface", family)
 
 
-def _add_text(slide, item: layouts.TextBox, font_name: str | None, *, placeholder=None, standard_spacing=False):
+def _add_text(slide, item: layouts.TextBox, font_name: str | None, *, placeholder=None, standard_spacing=False,
+              sample=None, size_override=False):
     shape = placeholder if placeholder is not None else slide.shapes.add_textbox(*item.position)
+    if placeholder is not None:
+        slide.shapes._spTree.remove(shape.element)
+        slide.shapes._spTree.insert_element_before(shape.element, "p:extLst")
     shape.name = item.name
     frame = shape.text_frame
     frame.clear()
     frame.word_wrap = True
     if placeholder is None or standard_spacing:
         frame.margin_left = frame.margin_right = frame.margin_top = frame.margin_bottom = 0
+    p_props, run_props = sample_run(sample) if sample is not None else (None, None)
 
     for index, line in enumerate(item.text.split("\n")):
         paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
+        if p_props is not None:
+            previous = paragraph._p.pPr
+            if previous is not None:
+                paragraph._p.remove(previous)
+            copied = deepcopy(p_props)
+            copy_image_links(copied, sample, slide)
+            paragraph._p.insert(0, copied)
         if placeholder is None or standard_spacing:
             paragraph.line_spacing = 1.2
             paragraph.space_before = paragraph.space_after = Pt(0)
         run = paragraph.add_run()
         run.text = line
+        if run_props is not None:
+            copied = deepcopy(run_props)
+            copy_image_links(copied, sample, slide)
+            run._r.insert(0, copied)
         if font_name is not None:
             set_run_family(run._r, font_name)
-        run.font.size = Pt(item.font_size)
+        if run.font.size is None or size_override:
+            run.font.size = Pt(item.font_size)
         if placeholder is None:
             run.font.bold = item.bold
             run.font.color.rgb = RGBColor(*item.color)
@@ -125,7 +147,7 @@ def build_deck(
         deck.slide_height = layouts.HEIGHT
     else:
         deck = open_template(template)
-        clear_example_slides(deck)
+    examples = list(deck.slides) if template is not None else []
 
     def scale_bounds(bounds):
         return tuple(
@@ -141,7 +163,11 @@ def build_deck(
         for reference in slide_spec.evidence:
             resolve_evidence(sources, reference)
         has_picture = artwork is not None
-        slide_layout = select_layout(deck, slide_spec.layout, has_picture) if template is not None else deck.slide_layouts[6]
+        reference = reference_slide(examples, deck, page, slide_spec.layout)
+        if reference is not None:
+            slide_layout = reference.slide_layout
+        else:
+            slide_layout = select_layout(deck, slide_spec.layout, has_picture) if template is not None else deck.slide_layouts[6]
         slide = deck.slides.add_slide(slide_layout)
         standard = page in standard_pages
         items = [item for item in layouts.text_boxes(slide_spec, theme, has_picture) if item.text]
@@ -158,22 +184,37 @@ def build_deck(
             parked = [chart_position] if slide_spec.chart else []
             if has_picture:
                 parked += [scale_bounds(layouts.artwork_box(slide_spec, theme)), scale_bounds(layouts.credit_box(slide_spec, theme))]
-            ink = _template_ink(slide)
-            slots = _place_template_items(slide, items, parked, scale_bounds, deck, ink, standard=standard)
+            samples = (match_slots(reference, deck, items, [scale_bounds(item.position) for item in items], parked)
+                       if reference is not None and not standard else [None] * len(items))
+            apply_visuals(reference, slide, {shape.shape_id for shape in samples if shape is not None})
+            ink = _template_ink(slide, deck)
+            if any(sample is not None for sample in samples):
+                slots = []
+                for item, sample in zip(items, samples, strict=True):
+                    shape = reuse_text_shape(slide, reference, sample) if sample is not None else None
+                    if shape is not None:
+                        shape.left, shape.top, shape.width, shape.height = sample.left, sample.top, sample.width, sample.height
+                    slots.append((replace(item, position=scale_bounds(item.position), color=ink), shape))
+            else:
+                slots = _place_template_items(slide, items, parked, scale_bounds, deck, ink, standard=standard)
             used = {shape.shape_id for _, shape in slots if shape is not None}
             for shape in list(slide.placeholders):
                 if shape.shape_id not in used:
                     shape.element.getparent().remove(shape.element)
-        for item, placeholder in slots:
-            if (page, item.name) in font_sizes:
+        for index, (item, placeholder) in enumerate(slots):
+            size_override = (page, item.name) in font_sizes
+            if size_override:
                 item = replace(item, font_size=font_sizes[page, item.name])
-            _add_text(slide, item, font_name, placeholder=placeholder, standard_spacing=standard)
+            sample = samples[index] if template is not None and placeholder is not None else None
+            _add_text(slide, item, font_name, placeholder=placeholder, standard_spacing=standard,
+                      sample=sample, size_override=size_override)
         if slide_spec.chart:
             _add_chart(slide, read_series(sources, slide_spec.chart), theme, has_picture, font_name,
                        position=chart_position, use_native_theme=template is not None)
         if has_picture:
             _add_illustration(slide, slide_spec, theme, artwork, font_name, scale_bounds=scale_bounds, ink=ink)
 
+    clear_example_slides(deck, len(examples))
     with _pending_output(output) as temporary:
         deck.save(temporary)
     return output
@@ -195,16 +236,22 @@ def _east_asian_family(run) -> str:
     return family.get("typeface", "") if family is not None else ""
 
 
-def _slide_background(slide):
-    for source in (slide, slide.slide_layout, slide.slide_layout.slide_master):
-        fills = source.element.xpath("./p:cSld/p:bg/p:bgPr/a:solidFill/a:srgbClr")
-        if fills:
-            return tuple(bytes.fromhex(fills[0].get("val")))
-    return None
-
-
-def _template_ink(slide):
-    background = _slide_background(slide)
+def _template_ink(slide, deck):
+    palette = theme_palette(slide)
+    background, pixels = background_design(slide, palette)
+    if pixels is None and background is None:
+        for shape in slide.shapes:
+            if (shape.name.startswith(ART_PREFIX) and (shape.width or 0) >= .85 * deck.slide_width
+                and (shape.height or 0) >= .85 * deck.slide_height):
+                layers = shape_art(shape, palette)
+                if layers:
+                    background, pixels = layers[0].color, layers[0].pixels
+    if pixels:
+        try:
+            with Image.open(BytesIO(pixels)) as raster:
+                background = ImageStat.Stat(raster.convert("RGB").resize((32, 32))).mean
+        except (OSError, Image.DecompressionBombError):
+            pass
     return layouts.COVER_TEXT if background and sum(background) / 3 < 115 else (23, 40, 64)
 
 
@@ -299,12 +346,26 @@ def inspect_deck(path: Path | BinaryIO) -> DeckSnapshot:
     deck = Presentation(path)
     snapshot = DeckSnapshot(width_emu=deck.slide_width, height_emu=deck.slide_height, slides=[])
     for slide in deck.slides:
-        color = _slide_background(slide)
+        palette = theme_palette(slide)
+        color, image = background_design(slide, palette)
         shapes = []
+        art = {}
         for shape in slide.shapes:
             state = _inspect_shape(shape)
             if state.image_sha256:
                 snapshot._images.setdefault(state.image_sha256, shape.image.blob)
             shapes.append(state)
-        snapshot.slides.append(SlideSnapshot(slide_id=slide.slide_id, shapes=shapes, background=color))
+            if state.name.startswith(ART_PREFIX):
+                art[state.shape_id] = shape_art(shape, palette)
+        page = SlideSnapshot(slide_id=slide.slide_id, shapes=shapes, background=color)
+        page._background_image = image
+        page._slide_art = art
+        layout = slide.slide_layout
+        if slide.element.get("showMasterSp", "1") not in {"0", "false"}:
+            inherited = list(layout.shapes)
+            if layout.element.get("showMasterSp", "1") not in {"0", "false"}:
+                inherited = list(layout.slide_master.shapes) + inherited
+            page._master_art = [layer for shape in inherited if not shape.is_placeholder
+                                for layer in shape_art(shape, palette)]
+        snapshot.slides.append(page)
     return snapshot

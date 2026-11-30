@@ -242,9 +242,13 @@ def select_layout(deck, role: str, has_picture: bool):
     return max((layout for master in deck.slide_masters for layout in master.slide_layouts), key=score)
 
 
-def clear_example_slides(deck) -> None:
-    # Remove the sample pages from the output copy; the imported masters and layouts stay attached.
+def clear_example_slides(deck, count: int) -> None:
+    # Remove the source pages after copying their reusable artwork and relationships.
+    if not count:
+        return
     slid_ids = deck.slides._sldIdLst
-    for slide in list(slid_ids):
+    for slide in list(slid_ids)[:count]:
         deck.part.drop_rel(slide.rId)
         slid_ids.remove(slide)
+    for index in deck.element.xpath("./p:custShowLst | ./p:extLst/p:ext/*[local-name()='sectionLst']"):
+        index.getparent().remove(index)
