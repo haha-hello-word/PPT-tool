@@ -4,9 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "course-ppt-agent"
-version = "0.3.0"
+version = "0.3.1"
 requires-python = ">=3.12"
-dependencies = ["pydantic>=2,<3", "python-pptx>=1,<2", "Pillow>=10", "lxml>=4", "python-docx>=1.1", "pypdf>=5", "mcp>=1.16,<2"]
+dependencies = [
+    "pydantic>=2,<3",
+    "python-pptx>=1,<2",
+    "Pillow>=10",
+    "lxml>=4",
+    # 6.2.1 does not provide Windows wheels for CPython 3.14.
+    "lxml>=6.2.0,!=6.2.1; sys_platform == 'win32' and python_version == '3.14'",
+    "python-docx>=1.1",
+    "pypdf>=5",
+    "mcp>=1.16,<2",
+]
 
 [project.gui-scripts]
 ppt-agent = "ppt_agent.app:main"

@@ -1,14 +1,28 @@
-# 纯 Python PPT Agent 0.3
+# 纯 Python PPT Agent 0.3.1
 
 从课程材料生成原生可编辑的 PowerPoint。在工作台选择风格和图片，逐页预览候选。改稿时先选定允许编辑的对象，检查修改差异，再确认版本或撤销。
 
 ## 更新与启动
 
-解压新版到新目录。在项目根目录用 Python 3.12 或更新版本运行：
+解压新版到新目录。在项目根目录用同一个 Python 3.12 或更新版本安装并启动。使用 PyCharm 时，请在项目终端运行这些命令。
 
 ```sh
-python -m pip install -e .
+python -m pip install --only-binary=:all: -e .
 python -m ppt_agent.app
+```
+
+0.3.1 修复了 Windows 上 Python 3.14 安装 `lxml` 时触发源码编译的问题。请由项目安装命令统一解析依赖。如果现有镜像提示找不到二进制包，可改用官方 PyPI 安装。
+
+```sh
+python -m pip install --only-binary=:all: --index-url https://pypi.org/simple -e .
+```
+
+在 Windows 上也可在新目录创建独立环境。以下以 Python 3.14 为例。
+
+```powershell
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: -e .
+.\.venv\Scripts\python.exe -m ppt_agent.app
 ```
 
 Tkinter 是桌面界面组件，可用 `python -m tkinter` 检查。Linux 通常通过系统的 `python3-tk` 软件包安装它。Windows 会优先查找系统字体中的微软雅黑、等线、黑体和宋体。macOS 和 Linux 也有常见字体的自动查找路径。若系统找不到可用预览字体，仍可生成有可编辑对象的 PPTX，工作台会显示逐页文字。
@@ -73,7 +87,7 @@ Tkinter 是桌面界面组件，可用 `python -m tkinter` 检查。Linux 通常
 ## 验证
 
 ```sh
-python -m pip install -e ".[test]"
+python -m pip install --only-binary=:all: -e ".[test]"
 python -m pytest -q
 python -m ppt_agent --help
 python -m ppt_agent project --help
