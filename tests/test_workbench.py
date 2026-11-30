@@ -46,6 +46,8 @@ def test_tk_workbench_offline_generate_edit_export_and_undo(monkeypatch, tmp_pat
 
     app = Workbench(root)
     monkeypatch.setattr(app, "_error", fail)
+    completed = []
+    monkeypatch.setattr(root, "bell", lambda: completed.append(app.status.get()))
     try:
         root.update()
         app.load_demo()
@@ -55,6 +57,7 @@ def test_tk_workbench_offline_generate_edit_export_and_undo(monkeypatch, tmp_pat
         app.generate()
         _wait(app)
         assert app.after and len(app.after.slides) == 6 and app.images
+        assert len(completed) == 1 and "已生成" in completed[0]
         app.save_draft()
         _wait(app)
         original, _ = app.store.active()
@@ -101,6 +104,64 @@ def test_tk_workbench_offline_generate_edit_export_and_undo(monkeypatch, tmp_pat
             after = app.after.slides[3].shapes[row]
             assert after.run_font_sizes == [size * 6 for size in before.run_font_sizes]
             assert after.bounds_emu == before.bounds_emu
+    finally:
+        app.close()
+
+
+def test_candidate_picture_drag_updates_version_and_history(monkeypatch, tmp_path):
+    from ppt_agent import workflow
+    from test_issue9_fixes import make_picture_deck
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    source = tmp_path / "source.pptx"
+    make_picture_deck(source)
+    store = workflow.initialize(tmp_path / "project", source, generated=False)
+    monkeypatch.setattr("ppt_agent.app.discover_font", lambda: None)
+    monkeypatch.setattr("ppt_agent.app.filedialog.askdirectory", lambda **_: str(store.root))
+    app = Workbench(root)
+    errors, rings = [], []
+    monkeypatch.setattr(app, "_error", errors.append)
+    monkeypatch.setattr(root, "bell", lambda: rings.append(app.status.get()))
+    try:
+        app.open_project()
+        _wait(app)
+        root.update()
+        assert app.history.get() == "v01 · 导入原稿"
+        app.objects.selection_set(1)
+        app.objects.event_generate("<<ListboxSelect>>")
+        root.update()
+        app.geometry_check.invoke()
+        app.edit_text.insert("1.0", "将图片移至右上角")
+        app.edit_button.invoke()
+        _wait(app)
+        root.update()
+        initial_run = app.run_id
+        assert initial_run and len(rings) == 1 and not errors
+        before = app.after.slides[0].shapes[1]
+        left, top, width, height = before.bounds_emu
+        label, raster = app.preview_labels[1], app.preview_rasters[1]
+        x = round((label.winfo_width() - raster.width) / 2 + (left + width / 2) * raster.width / app.after.width_emu)
+        y = round((label.winfo_height() - raster.height) / 2 + (top + height / 2) * raster.height / app.after.height_emu)
+        label.event_generate("<ButtonPress-1>", x=x, y=y)
+        root.update()
+        assert app.picture_drag is not None
+        label.event_generate("<B1-Motion>", x=x-40, y=y+45)
+        label.event_generate("<ButtonRelease-1>", x=x-40, y=y+45)
+        _wait(app)
+        assert not errors and len(rings) == 2 and app.run_id != initial_run
+        shifted = app.after.slides[0].shapes[1]
+        assert shifted.bounds_emu[0] < left and shifted.bounds_emu[1] > top
+        assert shifted.bounds_emu[2:] == (width, height)
+        app.confirm_button.invoke()
+        _wait(app)
+        assert app.history.get() == "v02 · 第 1 页 移动图片"
+        app.history.current(1)
+        app.switch_button.invoke()
+        _wait(app)
+        assert app.history.get() == "v01 · 导入原稿" and not errors
     finally:
         app.close()
 

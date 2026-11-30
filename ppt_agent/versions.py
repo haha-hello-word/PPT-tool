@@ -11,9 +11,9 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter
 
-from ppt_agent.schemas import CheckReport, Patch, TemplateApplication
+from ppt_agent.schemas import CandidateRevision, CheckReport, Patch, TemplateApplication
 
-CandidatePatch = TypeAdapter(Patch | TemplateApplication)
+CandidatePatch = TypeAdapter(Patch | TemplateApplication | CandidateRevision)
 
 
 @dataclass(frozen=True)
@@ -101,21 +101,38 @@ class VersionStore:
             project = self._project(db)
             return self._version(db, project["active_id"]), bool(project["generated"])
 
-    def stage(self, patch: Patch | TemplateApplication, candidate: Path, report: CheckReport) -> str:
+    def stage(self, patch: Patch | TemplateApplication | CandidateRevision, candidate: Path, report: CheckReport,
+              *, replaces: str | None = None) -> str:
         run_id = uuid4().hex
         destination = self.root / "candidates" / f"{run_id}.pptx"
         try:
             with self._db(write=True) as db:
                 if self._project(db)["active_id"] != patch.base_version_id:
                     raise ValueError("活动版本已经变化，请重新生成补丁")
+                if replaces:
+                    previous = self._candidate(db, replaces)
+                    if previous["state"] != "pending" or previous["base_id"] != patch.base_version_id:
+                        raise ValueError("原候选已变化，请重新打开候选后拖动。")
                 shutil.copyfile(candidate, destination)
                 db.execute("INSERT INTO candidates VALUES (?, ?, ?, ?, ?, 'pending')", (
                     run_id, patch.base_version_id, digest(destination), report.model_dump_json(), patch.model_dump_json(),
                 ))
+                if replaces:
+                    db.execute("UPDATE candidates SET state = 'discarded' WHERE id = ?", (replaces,))
         except BaseException:
             destination.unlink(missing_ok=True)
             raise
         return run_id
+
+    def pending_file(self, run_id: str) -> tuple[Path, dict]:
+        with self._db() as db:
+            row = self._candidate(db, run_id)
+            if row["state"] != "pending" or row["base_id"] != self._project(db)["active_id"]:
+                raise ValueError("候选版本已变化，请重新打开当前文稿。")
+            path = self.root / "candidates" / f"{run_id}.pptx"
+            if not path.exists():
+                path = self._version_path(run_id)
+            return path, dict(row)
 
     def _candidate(self, db, run_id: str):
         row = db.execute("SELECT * FROM candidates WHERE id = ?", (run_id,)).fetchone()

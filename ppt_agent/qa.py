@@ -197,7 +197,10 @@ def _preview(snapshot, slide_id, font_path, font_index):
         if excess > 0:
             overflow[shape.shape_id] = excess
         for index, line in enumerate(lines):
-            draw.text((left, top + index * spacing), line, font=font, fill=shape.color or "#172840", anchor="lt")
+            line_top = top + index * spacing
+            if line_top >= image.height:
+                break
+            draw.text((left, line_top), line, font=font, fill=shape.color or "#172840", anchor="lt")
     return image, overflow
 
 
@@ -254,15 +257,25 @@ def check_edit(
 
     unverified = ["真实 PowerPoint 渲染效果"]
     affected = {c.target.slide_id for c in changes if c.field != "chart_series"}
+    fields_by_target = {}
+    for change in changes:
+        fields_by_target.setdefault(change.target.key, set()).add(change.field)
+    photo_moves = {key for key, fields in fields_by_target.items()
+                   if fields <= {"left", "top"} and original_shapes[key].kind == "picture"}
+    pages = {slide.slide_id: page for page, slide in enumerate(after.slides, 1)}
     moved = {c.target.key for c in changes if c.field in GEOMETRY_FIELDS
-             and (generated or original_shapes[c.target.key].kind == "chart")}
+             and (generated or original_shapes[c.target.key].kind == "chart")} | photo_moves
     if moved:
         old_pairs = _overlap_areas(before)
         for (slide_id, first, second), area in _overlap_areas(after).items():
             excess = area - old_pairs.get((slide_id, first, second), 0)
             if excess > 0:
                 for shape_id in (first, second):
-                    if (slide_id, shape_id) in moved:
+                    if (slide_id, shape_id) in photo_moves:
+                        warning = f"第 {pages[slide_id]} 页图片 {shape_id} 与其他对象重叠，请核对遮挡。"
+                        if warning not in unverified:
+                            unverified.append(warning)
+                    elif (slide_id, shape_id) in moved:
                         findings.append(Finding(
                             code="overlap", slide_id=slide_id, shape_id=shape_id,
                             excess=excess, unit="EMU²",
@@ -272,7 +285,6 @@ def check_edit(
             {change.target.key for change in changes if change.field == "run_font_sizes"}
             - {change.target.key for change in changes if change.field != "run_font_sizes"}
         )
-        pages = {slide.slide_id: page for page, slide in enumerate(after.slides, 1)}
         for finding in _text_findings(after, affected, font_path, font_index, before):
             if (finding.slide_id, finding.shape_id) in resize_only:
                 unverified.append(f"第 {pages[finding.slide_id]} 页对象 {finding.shape_id} 可能溢出。确认前请检查字号和文字框。")

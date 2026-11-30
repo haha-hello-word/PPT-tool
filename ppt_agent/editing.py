@@ -229,8 +229,12 @@ def apply_patch(
     if sha256(raw).hexdigest() != patch.base_sha256:
         raise ValueError("基准文件摘要与补丁不符")
     deck = Presentation(BytesIO(raw))
+    # Presentation.slides renumbers slide parts in memory. Use the original
+    # presentation relationships so edits keep names from the source ZIP.
+    slide_ids = deck.element.sldIdLst
+    slides = [deck.part.related_slide(item.rId) for item in slide_ids] if slide_ids is not None else []
     targets = {(slide.slide_id, shape.shape_id): (slide, shape)
-               for slide in deck.slides for shape in slide.shapes}
+               for slide in slides for shape in slide.shapes}
     before = inspect_deck(BytesIO(raw))
     parts = {}
     workbooks = {}

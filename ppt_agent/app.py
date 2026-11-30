@@ -8,14 +8,14 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 from uuid import uuid4
 
-from PIL import ImageTk
+from PIL import ImageDraw, ImageTk
 
 from ppt_agent import workflow
 from ppt_agent.dialogs import (
     ChoiceCheckbutton, ImageDialog, TemplateDialog, open_chart_data_dialog, open_font_dialog, open_model_dialog, open_theme_dialog,
 )
 from ppt_agent.fonts import discover_font, family_name, select_index
-from ppt_agent.local_edits import ObjectScale, TextScale, explicit_edit
+from ppt_agent.local_edits import ObjectScale, TextScale, explicit_edit, picture_move
 from ppt_agent.local_planner import LocalPlanner
 from ppt_agent.mcp_tools import ToolError, call_tools
 from ppt_agent.retrieval import rank_passages
@@ -27,6 +27,7 @@ from ppt_agent.sources import SOURCE_FILETYPES, csv_columns, load_sources, plann
 from ppt_agent.templates import TemplateLibrary
 from ppt_agent.themes import THEMES, recommend_theme
 from ppt_agent.versions import VersionStore
+from ppt_agent.web_research import research_topic
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "evals" / "fixtures"
@@ -44,7 +45,7 @@ OBJECT_LABELS = {"text": ("▤", "文字"), "picture": ("▣", "图片"), "chart
 class Workbench:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("PPT Agent 0.9")
+        root.title("PPT Agent 0.10")
         root.geometry("1350x800")
         root.minsize(980, 680)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -56,11 +57,16 @@ class Workbench:
         self.store: VersionStore | None = None
         self.draft: Path | None = None
         self.outline = None
+        self.presentation_examples = ()
         self.run_id: str | None = None
         self.can_undo = False
         self.document_generated = True
         self.before = self.after = None
         self.images = []
+        self.preview_rasters = [None, None]
+        self.picture_drag = None
+        self.drag_image = None
+        self.history_ids = {}
 
         self.mode = tk.StringVar(value=OFFLINE)
         self._active_mode = OFFLINE
@@ -79,6 +85,7 @@ class Workbench:
         self.selected_template = None
         self.template_label = tk.StringVar(value="内置风格")
         self.read_pictures = tk.BooleanVar(value=False)
+        self.use_web = tk.BooleanVar(value=False)
         self.theme_choice = tk.StringVar(value="自动匹配")
         self.theme_keyword = tk.StringVar()
         self.theme_status = tk.StringVar(value="自动匹配")
@@ -162,7 +169,7 @@ class Workbench:
         self.next_page.pack(side="left", padx=2)
         self.overview = ttk.Button(navigation, text="页面总览", command=self.show_overview)
         self.overview.pack(side="left", padx=8)
-        ttk.Label(navigation, text="近似预览").pack(side="left")
+        ttk.Label(navigation, text="近似预览 · 可拖动图片").pack(side="left")
         for button in (self.back_page, self.next_page, self.overview):
             button.state(["disabled"])
         self.root.bind("<Prior>", lambda _: self.turn_page(-1))
@@ -178,6 +185,9 @@ class Workbench:
             holder.pack_propagate(False)
             item = ttk.Label(holder, anchor="center")
             item.pack(fill="both", expand=True)
+            item.bind("<ButtonPress-1>", lambda event, side=column: self._start_picture_drag(event, side))
+            item.bind("<B1-Motion>", self._preview_picture_drag)
+            item.bind("<ButtonRelease-1>", self._finish_picture_drag)
             self.preview_labels.append(item)
             self.preview_holders.append(holder)
         preview_area.bind("<Configure>", lambda _: self.draw_previews())
@@ -211,6 +221,7 @@ class Workbench:
         mode_options.pack(fill="x")
         self.demo_button = ttk.Button(mode_options, text="加载问卷演示材料", command=self.load_demo)
         self.vision_button = ChoiceCheckbutton(mode_options, text="在线识别所选图片内容", variable=self.read_pictures)
+        self.research_button = ChoiceCheckbutton(tab, text="联网补充资料与演示参考", variable=self.use_web)
         self.plan_button = ttk.Button(tab, text="生成大纲", command=self.plan)
         self.plan_button.pack(fill="x", pady=2)
         self.outline_view = tk.Text(tab, width=31, height=13, wrap="word", state="disabled")
@@ -247,7 +258,7 @@ class Workbench:
         ttk.Label(tab, text="改稿指令").pack(anchor="w")
         self.edit_text = tk.Text(tab, width=30, height=3, wrap="word")
         self.edit_text.pack(fill="x", pady=(2, 5))
-        ttk.Label(tab, text="例如：将文字放大 20%，或将图表缩小到 50%",
+        ttk.Label(tab, text="例如：将图片移至右上角，或将字号设为 32 pt",
                   wraplength=300).pack(anchor="w", pady=(0, 5))
         self.edit_button = ttk.Button(tab, text="生成改稿候选", command=self.edit, style="Primary.TButton")
         self.edit_button.pack(fill="x")
@@ -333,6 +344,7 @@ class Workbench:
 
     def _invalidate_outline(self):
         self.outline = None
+        self.presentation_examples = ()
         self.illustrations.clear()
         self._text(self.outline_view, "")
 
@@ -366,6 +378,10 @@ class Workbench:
         else:
             self.api_banner.pack_forget()
         ready = not self.busy and (not self.is_online or self.online_ready)
+        if self.mode.get() == LOCAL or self.is_online:
+            self.research_button.pack(anchor="w", pady=2, before=self.plan_button)
+        else:
+            self.research_button.pack_forget()
         selected = self._selected_shapes()
         can_edit = not self.busy and self.run_id is None and (self.store is not None or self.draft is not None)
         for widget, enabled in (
@@ -374,6 +390,7 @@ class Workbench:
             (self.demo_button, not self.busy), (self.replay_button, not self.busy),
             (self.example_button, not self.busy),
             (self.vision_button, not self.busy and self.online_ready), (self.plan_button, ready),
+            (self.research_button, ready),
             (self.generate_button, ready and self.outline is not None),
             (self.edit_button, can_edit), (self.apply_template_button, can_edit),
             (self.chart_data_button, can_edit and len(selected) == 1 and selected[0].chart_series is not None),
@@ -479,6 +496,7 @@ class Workbench:
                 self._display(None, result, page)
                 self._text(self.report, f"已将 {family} 写入候选 PPTX。请查看换行后导出或保存为项目。")
                 self.status.set("字体已应用到候选 PPTX")
+                self.root.bell()
         else:
             store = self.store
 
@@ -489,8 +507,9 @@ class Workbench:
                 self._remember_font(family, choice, future=False)
                 self.refresh_project()
                 self.pending.set(result[0])
-                self.restore_candidate()
-                self.status.set(f"字体已写入候选：{family}，确认后保存为版本")
+                if self.restore_candidate():
+                    self.status.set(f"字体已写入候选：{family}，确认后保存为版本")
+                    self.root.bell()
 
         self._submit("正在应用文稿字体…", work, done)
 
@@ -658,13 +677,22 @@ class Workbench:
 
         keyword = self.theme_keyword.get()
         use_vision = self.online_ready and self.read_pictures.get()
+        use_web = self.mode.get() != OFFLINE and self.use_web.get()
         self._invalidate_outline()
 
         def work():
             sources = load_sources(paths)
             self.guard_credentials(planning_context(sources))
             evidence_sources = workflow.describe_material_images(planner, sources) if use_vision else sources
+            research = research_topic(brief.topic) if use_web else None
+            if research:
+                for key, source in research.sources.items():
+                    while key in evidence_sources:
+                        key += "-网络"
+                    evidence_sources[key] = source
             materials = planning_context(evidence_sources)
+            self.guard_credentials(materials, [(item.title, item.url, item.guidance) for item in research.examples]
+                                   if research else ())
             try:
                 selected, evidence = call_tools([
                     ("recommend_ppt_theme", {"topic": brief.topic, "keyword": keyword}),
@@ -675,17 +703,27 @@ class Workbench:
             except ToolError:
                 theme = recommend_theme(brief.topic, keyword)
                 matches = rank_passages(brief.topic, materials)
-            return workflow.plan_outline(planner, brief, evidence_sources, evidence=matches), theme, evidence_sources
+            outline = workflow.plan_outline(planner, brief, evidence_sources, evidence=matches,
+                                            presentation_examples=research.examples if research else ())
+            self.guard_credentials(outline.model_dump())
+            return outline, theme, evidence_sources, research
 
         def done(result):
-            outline, self.effective_theme, evidence_sources = result
+            outline, self.effective_theme, evidence_sources, research = result
             self.outline = (outline, evidence_sources)
+            self.presentation_examples = research.examples if research else ()
             self.illustrations.clear()
             self.theme_status.set(THEMES[self._theme(brief.topic)].label)
             self.draft = None
-            lines = [f"{i}. {p.title}\n{p.message}" for i, p in enumerate(outline.slides, 1)]
+            lines = [f"{i}. {p.title}\n" + ("\n".join(f"• {point}" for point in p.points) if p.points else p.message)
+                     for i, p in enumerate(outline.slides, 1)]
             if outline.missing:
                 lines.append("材料待补\n" + "\n".join(outline.missing))
+            if research:
+                urls = [source.source_url for source in research.sources.values()]
+                lines.append("联网资料与演示参考\n" + "\n".join([*urls, *[example.url for example in research.examples]]))
+                if research.missing:
+                    lines.append("；".join(research.missing) + "。大纲已依据可用材料生成。")
             self._text(self.outline_view, "\n\n".join(lines))
             self.status.set("大纲待确认")
             if on_ready is not None:
@@ -707,6 +745,7 @@ class Workbench:
             self._error(exc)
             return
         outline, sources = self.outline
+        examples = self.presentation_examples
         theme = self._theme(self.brief_vars["topic"].get())
         artwork = dict(self.illustrations)
         selected_template = self.selected_template
@@ -732,12 +771,13 @@ class Workbench:
                 verdict = "示例已生成。第 4 页是用随包 CSV 生成的柱状图。可用「页面总览」浏览，再点击「直接导出 PPTX…」。\n\n" + verdict
             self._text(self.report, verdict + f" 共 {len(snapshot.slides)} 页。用「上一页」「下一页」或「页面总览」浏览。")
             self.status.set("一键示例已生成" if example else "草稿已生成，可直接改稿或保存项目")
+            self.root.bell()
 
         def work():
             template = TemplateLibrary(selected_template[0]).read(selected_template[1]) if selected_template else None
             workflow.generate_from_outline(
                 planner, outline, sources, output, theme=theme, images=artwork,
-                template=template, font_override=font_override, **font,
+                template=template, font_override=font_override, presentation_examples=examples, **font,
             )
             return inspect_deck(output)
 
@@ -790,12 +830,44 @@ class Workbench:
         self.candidates = {c["id"]: c for c in state["candidates"] if c["state"] == "pending"}
         self.pending["values"] = list(self.candidates)
         self.pending.set("")
-        self.history["values"] = [v["id"] for v in reversed(state["versions"])]
-        self.history.set(version.version_id)
+        snapshot = inspect_deck(version.path)
+        self._show_history(state, snapshot)
         self.run_id = None
-        self._display(inspect_deck(version.path), None, max(0, page) if page is not None else 0, selected_ids)
+        self._display(snapshot, None, max(0, page) if page is not None else 0, selected_ids)
         self._text(self.report, "")
         self.status.set("项目已打开，可选择页面和对象")
+
+    def _show_history(self, state, snapshot):
+        reports = {item["id"]: item for item in state["candidates"] if item["state"] == "confirmed"}
+        pages = {slide.slide_id: i for i, slide in enumerate(snapshot.slides, 1)}
+        kinds = {(slide.slide_id, shape.shape_id): shape.kind for slide in snapshot.slides for shape in slide.shapes}
+        self.history_ids = {}
+        for number, version in enumerate(state["versions"], 1):
+            record = reports.get(version["id"])
+            if record:
+                report, patch = record["report"], record["patch"]
+                original = patch.get("original", patch)
+                fields = {change["field"] for change in report["changes"]}
+                actions = [label for key, label in (("text", "修改文字"), ("font_families", "更换字体"),
+                           ("run_font_sizes", "调整字号"), ("chart_series", "更新图表")) if key in fields]
+                if fields & set(GEOMETRY_FIELDS):
+                    geometry = [item for item in report["changes"] if item["field"] in GEOMETRY_FIELDS]
+                    only_moved_pictures = all(item["field"] in {"left", "top"} and
+                                              kinds.get((item["target"]["slide_id"], item["target"]["shape_id"])) == "picture"
+                                              for item in geometry)
+                    actions.append("移动图片" if patch.get("movements") or only_moved_pictures else "调整位置或尺寸")
+                if original.get("template_name"):
+                    actions.insert(0, f"套用模板 {original['template_name'][:12]}")
+                affected = {pages.get(change["target"]["slide_id"]) for change in report["changes"]}
+                prefix = f"第 {next(iter(affected))} 页 " if len(affected) == 1 and None not in affected else ""
+                title = prefix + ("、".join(actions) or "调整文稿")
+            else:
+                title = "初始草稿" if state["generated"] else "导入原稿"
+            name = f"v{number:02d} · {title}"
+            self.history_ids[name] = version["id"]
+            if version["id"] == state["active_id"]:
+                self.history.set(name)
+        self.history["values"] = list(reversed(self.history_ids))
 
     def _display(self, before, after, page=0, selected_ids=()):
         self.before, self.after = before, after
@@ -815,7 +887,7 @@ class Workbench:
 
     def _page_shapes(self):
         index = self.pages.current()
-        editable = self.before or (self.after if self.draft else None)
+        editable = self.after if self.run_id else self.before or (self.after if self.draft else None)
         return editable.slides[index].shapes if editable and 0 <= index < len(editable.slides) else []
 
     def _selected_shapes(self):
@@ -827,6 +899,7 @@ class Workbench:
         self.draw_previews()
 
     def refresh_view(self, selected_ids=()):
+        self.picture_drag = None
         index = self.pages.current()
         if index < 0:
             return
@@ -856,12 +929,13 @@ class Workbench:
         if index < 0:
             return
         self.images = []
+        self.preview_rasters = [None, None]
         selected_ids = {item.shape_id for item in self._selected_shapes()}
         try:
             settings = self._font()
         except (OSError, ValueError):
             settings = {"font_path": None, "font_index": 0}
-        for label, snapshot in zip(self.preview_labels, (self.before, self.after), strict=True):
+        for column, (label, snapshot) in enumerate(zip(self.preview_labels, (self.before, self.after), strict=True)):
             if snapshot is None:
                 label.configure(image="", text="—")
                 continue
@@ -871,6 +945,7 @@ class Workbench:
                 width = label.winfo_width()
                 preview.thumbnail((max(1, width - 8) if width > 1 else 360, 236))
                 highlight_selection(preview, snapshot, page.slide_id, selected_ids)
+                self.preview_rasters[column] = preview
                 image = ImageTk.PhotoImage(preview, master=self.root)
                 self.images.append(image)
                 lines = [s.text for s in page.shapes if s.text] if settings["font_path"] is None else []
@@ -879,6 +954,83 @@ class Workbench:
                                 wraplength=max(160, label.winfo_width() - 12))
             except (OSError, ValueError) as exc:
                 label.configure(image="", text=f"预览不可用\n{exc}")
+
+    def _start_picture_drag(self, event, column):
+        if self.busy or (column == 0 and self.run_id) or (column == 1 and not self.run_id and not self.draft):
+            return
+        raster = self.preview_rasters[column]
+        snapshot = (self.before, self.after)[column]
+        page = self.pages.current()
+        if raster is None or snapshot is None or page < 0:
+            return
+        label = self.preview_labels[column]
+        x = event.x - (label.winfo_width() - raster.width) / 2
+        y = event.y - (label.winfo_height() - raster.height) / 2
+        if not (0 <= x < raster.width and 0 <= y < raster.height):
+            return
+        sx, sy = raster.width / snapshot.width_emu, raster.height / snapshot.height_emu
+        slide = snapshot.slides[page]
+        for shape in reversed(slide.shapes):
+            left, top, width, height = shape.bounds_emu
+            if shape.kind != "picture" or not (left <= x / sx < left + width and top <= y / sy < top + height):
+                continue
+            self.objects.selection_clear(0, "end")
+            for index, listed in enumerate(self._page_shapes()):
+                if listed.shape_id == shape.shape_id:
+                    self.objects.selection_set(index)
+                    self.objects.see(index)
+                    break
+            target = ObjectRef(slide_id=slide.slide_id, shape_id=shape.shape_id)
+            self.picture_drag = (column, page, snapshot, target, shape, event.x, event.y, sx, sy)
+            self._selection_changed()
+            break
+
+    def _drag_operation(self, event):
+        _, _, snapshot, target, shape, start_x, start_y, sx, sy = self.picture_drag
+        left, top = shape.bounds_emu[:2]
+        return picture_move(target, shape, snapshot, left + round((event.x - start_x) / sx),
+                            top + round((event.y - start_y) / sy))
+
+    def _preview_picture_drag(self, event):
+        if not self.picture_drag or self.busy:
+            return
+        column, _, _, _, shape, start_x, start_y, sx, sy = self.picture_drag
+        if max(abs(event.x - start_x), abs(event.y - start_y)) < 3:
+            return
+        if self.preview_rasters[column] is None:
+            return
+        raster = self.preview_rasters[column].copy()
+        left, top, width, height = shape.bounds_emu
+        if operation := self._drag_operation(event):
+            left = operation.left if operation.left is not None else left
+            top = operation.top if operation.top is not None else top
+        ImageDraw.Draw(raster).rectangle((round(left * sx), round(top * sy), round((left + width) * sx),
+                                         round((top + height) * sy)), outline="#d57620", width=3)
+        self.drag_image = ImageTk.PhotoImage(raster, master=self.root)
+        self.preview_labels[column].configure(image=self.drag_image)
+
+    def _finish_picture_drag(self, event):
+        if not self.picture_drag:
+            return
+        _, page, _, _, _, start_x, start_y, _, _ = self.picture_drag
+        moved = max(abs(event.x - start_x), abs(event.y - start_y)) >= 3
+        operation = self._drag_operation(event) if moved else None
+        self.picture_drag = None
+        self.draw_previews()
+        self.drag_image = None
+        if self.busy or not moved:
+            return
+        if operation is None:
+            self.status.set("图片无法向该方向继续移动")
+            return
+        store, draft, pending = self.store, self.draft, self.run_id
+
+        def work():
+            editable = store or workflow.initialize(Path(self.temp.name) / uuid4().hex, draft, generated=True)
+            return editable, workflow.stage_picture_move(editable, operation, pending=pending)
+
+        self._submit("正在检查图片移动候选…", work,
+                     lambda result: self._show_edit_candidate(result, page, {operation.target.shape_id}))
 
     def turn_page(self, offset):
         index = self.pages.current() + offset
@@ -1038,13 +1190,14 @@ class Workbench:
 
         self._submit("正在规划并检查改稿…", work, lambda result: self._show_edit_candidate(result, page_index))
 
-    def _show_edit_candidate(self, result, page):
+    def _show_edit_candidate(self, result, page, selected_ids=()):
         self.store, run_id = result
         self.refresh_project(page)
         self.pending.set(run_id)
-        self.restore_candidate()
+        if self.restore_candidate(page=page if selected_ids else None, selected_ids=selected_ids):
+            self.root.bell()
 
-    def restore_candidate(self):
+    def restore_candidate(self, *, page=None, selected_ids=()):
         run_id = self.pending.get()
         if self.busy or self.store is None or run_id not in self.candidates:
             return
@@ -1055,12 +1208,13 @@ class Workbench:
             candidate = self.store.root / "candidates" / f"{run_id}.pptx"
             after = inspect_deck(candidate if candidate.exists() else versions / f"{run_id}.pptx")
             report = CheckReport.model_validate(item["report"])
-            page = max(0, self.pages.current())
-            if report.changes:
+            requested_page = page
+            page = max(0, self.pages.current()) if page is None else page
+            if report.changes and requested_page is None:
                 first = report.changes[0].target.slide_id
                 page = next(i for i, slide in enumerate(before.slides) if slide.slide_id == first)
             self.run_id = run_id
-            ids = {change.target.shape_id for change in report.changes if change.target.slide_id == before.slides[page].slide_id}
+            ids = selected_ids or {change.target.shape_id for change in report.changes if change.target.slide_id == before.slides[page].slide_id}
             self._display(before, after, page, ids)
             changes = []
             for change in report.changes:
@@ -1069,6 +1223,9 @@ class Workbench:
                     field = "字号（pt）"
                     old = "、".join(f"{size / 100:g}" for size in dict.fromkeys(old))
                     new = "、".join(f"{size / 100:g}" for size in dict.fromkeys(new))
+                elif field in {"left", "top"}:
+                    field = "横向位置（cm）" if field == "left" else "纵向位置（cm）"
+                    old, new = f"{old / 360_000:.2f}", f"{new / 360_000:.2f}"
                 changes.append(f"{change.target.slide_id}/{change.target.shape_id} {field}\n{old}\n→ {new}")
             if report.summary:
                 changes.insert(0, report.summary)
@@ -1077,6 +1234,7 @@ class Workbench:
                 changes.append("待人工检查\n" + "\n".join(report.unverified))
             self._text(self.report, "\n\n".join(changes))
             self.status.set("改稿候选等待确认")
+            return True
         except Exception as exc:
             self._error(exc)
 
@@ -1094,7 +1252,7 @@ class Workbench:
 
     def checkout(self, undo=False):
         if not self.busy and self.store is not None:
-            store, version = self.store, None if undo else self.history.get()
+            store, version = self.store, None if undo else self.history_ids[self.history.get()]
             page = self.pages.current()
             self._submit("正在切换版本…", lambda: store.checkout(version), lambda _: self.refresh_project(page))
 

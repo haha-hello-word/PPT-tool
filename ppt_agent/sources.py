@@ -16,6 +16,7 @@ class Source:
     digest: str
     text: str
     illustration: Illustration | None = None
+    source_url: str | None = None
 
 
 type SourceIndex = dict[str, Source]
@@ -189,5 +190,6 @@ def planning_context(index: SourceIndex, *, max_chars: int = 24_000) -> list[dic
         contexts.append({
             "material_id": material_id, "sha256": source.digest, "format": source.path.suffix.lower(),
             "lines": lines, "total_lines": len(source.text.splitlines()),
+            **({"source_url": source.source_url} if source.source_url else {}),
         })
     return contexts

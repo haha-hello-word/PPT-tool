@@ -209,6 +209,13 @@ class TemplateApplication(Contract):
     template_name: Text
 
 
+class CandidateRevision(Contract):
+    base_version_id: Text
+    base_sha256: SHA256
+    original: Patch | TemplateApplication
+    movements: list[MoveResize] = Field(min_length=1)
+
+
 class Change(Contract):
     target: ObjectRef
     field: EditField
@@ -233,6 +240,7 @@ class Brief(Contract):
 class OutlineItem(Contract):
     title: Text
     message: Text
+    points: list[Text] = Field(default_factory=list, max_length=6)
 
 
 class Outline(Contract):

@@ -3,6 +3,7 @@
 from copy import deepcopy
 from io import BytesIO
 from itertools import product
+import re
 
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.oxml.ns import qn
@@ -47,26 +48,66 @@ def _text_slots(slide, deck):
     ]
 
 
-def reference_slide(examples, deck, page, role):
+def is_closing_title(heading):
+    return bool(re.search(r"^总结|^结论|^小结|^材料回顾|^要点回顾|^致谢|谢谢|感谢|^答疑|^问答|^q\s*&\s*a|^thank|^conclusion|^summary|^recap|^closing", heading, re.I))
+
+
+def _profile(slide, deck):
+    slots = _text_slots(slide, deck)
+    title = slide.shapes.title
+    if title is None and slots:
+        title = min(slots, key=lambda item: (item.top, -item.width))
+    heading = title.text.split("\n", 1)[0].strip() if title is not None else ""
+    bodies = [shape for shape in slots if title is None or shape.shape_id != title.shape_id]
+    columns = any(
+        (a.left + a.width <= b.left or b.left + b.width <= a.left)
+        and min(a.top + a.height, b.top + b.height) - max(a.top, b.top) >= .2 * min(a.height, b.height)
+        for index, a in enumerate(bodies) for b in bodies[index + 1:]
+    )
+    chart = any(shape.has_chart or shape.has_table for shape in slide.shapes)
+    picture = any(is_embedded_picture(shape) and _has_area(shape)
+                  and .10 <= shape.width * shape.height / (deck.slide_width * deck.slide_height) <= .75
+                  for shape in slide.shapes)
+    kind = slide.slide_layout.name.strip().casefold()
+    cover = bool(re.search(r"封面|题名|^title slide$|^cover\b", kind) or re.search(r"^封面|^cover\b", heading, re.I))
+    return slots, cover, is_closing_title(heading), chart, columns, picture
+
+
+def slide_role(slide, deck, page):
+    slots, cover, closing, chart, columns, picture = _profile(slide, deck)
+    if chart:
+        return "column_chart"
+    if closing:
+        return "closing"
+    if columns:
+        return "two_columns"
+    if cover or (page == 1 and sum(len(shape.text.strip()) for shape in slots) < 150):
+        return "cover"
+    return "picture" if picture else "bullets"
+
+
+def reference_slide(examples, deck, page, role, *, has_picture=False):
     if not examples:
         return None
-    if role == "cover" or len(examples) == 1:
-        return examples[0]
-    candidates = examples[1:]
-
-    def score(slide):
-        slots = _text_slots(slide, deck)
-        if role == "column_chart":
-            return int(any(shape.has_chart for shape in slide.shapes)) * 5 + int(bool(slots))
-        if role == "two_columns":
-            starts = sorted(shape.left for shape in slots)
-            columns = len(starts) >= 3 and starts[-1] - starts[0] > deck.slide_width * .28
-            return 4 * columns + min(len(slots), 3)
-        return min(len(slots), 2) + 2 * int(not any(shape.has_chart for shape in slide.shapes))
-
-    best = max(map(score, candidates))
-    matching = [slide for slide in candidates if score(slide) == best]
-    return matching[(page - 2) % len(matching)]
+    ranking = []
+    for index, slide in enumerate(examples):
+        slots, cover, closing, chart, columns, picture = _profile(slide, deck)
+        if role == "cover":
+            fit = 12 * cover + 2 * (index == 0) - 7 * chart - 4 * closing - 3 * columns
+        elif role == "column_chart":
+            fit = 12 * chart - 5 * cover - 5 * closing
+        elif role == "two_columns":
+            fit = 12 * columns - 8 * chart - 5 * cover - 5 * closing
+        elif role == "closing":
+            fit = 12 * closing - 5 * cover - 8 * chart
+        else:
+            fit = 6 * (picture and (has_picture or role == "picture")) - 8 * chart - 6 * closing - 6 * cover - 2 * columns
+            if index == 0 and len(examples) > 1:
+                fit -= 2
+        ranking.append((fit + min(len(slots), 2), slide))
+    best = max(score for score, _ in ranking)
+    matching = [slide for score, slide in ranking if score == best]
+    return matching[(page - 1) % len(matching)]
 
 
 def copy_image_links(element, source, target):

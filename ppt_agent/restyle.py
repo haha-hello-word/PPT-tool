@@ -9,7 +9,7 @@ from pptx.oxml.xmlchemy import OxmlElement
 from pptx.oxml.ns import qn
 
 from ppt_agent.pptx_io import _pending_output
-from ppt_agent.template_design import append_artwork, reference_slide
+from ppt_agent.template_design import append_artwork, reference_slide, slide_role
 from ppt_agent.template_preview import background_design, theme_palette
 from ppt_agent.templates import open_template
 
@@ -63,7 +63,7 @@ def restyle_deck(source, template, output):
     updated, skipped = 0, 0
 
     for page, slide in enumerate(deck.slides, 1):
-        role = "cover" if page == 1 else ("column_chart" if any(shape.has_chart for shape in slide.shapes) else "bullets")
+        role = slide_role(slide, deck, page)
         reference = reference_slide(examples, style, page, role)
         original = background_design(slide, theme_palette(slide))
         color, pixels = background_design(reference, theme_palette(reference))

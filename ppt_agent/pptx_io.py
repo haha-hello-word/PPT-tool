@@ -25,7 +25,8 @@ from PIL import Image, ImageStat
 from ppt_agent import layouts
 from ppt_agent.media import Illustration
 from ppt_agent.template_design import (
-    ART_PREFIX, apply_visuals, copy_image_links, is_embedded_picture, match_slots, reference_slide, reuse_text_shape, sample_run,
+    ART_PREFIX, apply_visuals, copy_image_links, is_closing_title, is_embedded_picture, match_slots, reference_slide,
+    reuse_text_shape, sample_run,
 )
 from ppt_agent.template_preview import background_design, shape_art, theme_palette
 from ppt_agent.themes import THEMES
@@ -149,7 +150,7 @@ def build_deck(
     spec: DeckSpec, sources: SourceIndex, output: Path, *,
     images: dict[int, Illustration] | None = None, font_name: str | None = layouts.FONT_NAME,
     template: bytes | None = None, standard_pages: set[int] | None = None,
-    font_sizes: dict[tuple[int, str], int] | None = None,
+    font_sizes: dict[tuple[int, str], int] | None = None, presentation_examples=(),
 ) -> Path:
     if output.suffix.lower() != ".pptx":
         raise ValueError("输出文件必须使用 .pptx 扩展名")
@@ -173,15 +174,28 @@ def build_deck(
     standard_pages = standard_pages or set()
     for page, slide_spec in enumerate(spec.slides, 1):
         artwork = images.get(page)
+        source_urls = []
         for reference in slide_spec.evidence:
             resolve_evidence(sources, reference)
+            if url := sources[reference.material_id].source_url:
+                source_urls.append(url)
         has_picture = artwork is not None
-        reference = reference_slide(examples, deck, page, slide_spec.layout)
+        role = slide_spec.layout
+        if role == "bullets" and page == len(spec.slides) and is_closing_title(slide_spec.title):
+            role = "closing"
+        reference = reference_slide(examples, deck, page, role, has_picture=has_picture)
         if reference is not None:
             slide_layout = reference.slide_layout
         else:
             slide_layout = select_layout(deck, slide_spec.layout, has_picture) if template is not None else deck.slide_layouts[6]
         slide = deck.slides.add_slide(slide_layout)
+        notes = []
+        if source_urls:
+            notes.append("本页联网资料\n" + "\n".join(dict.fromkeys(source_urls)))
+        if page == 1 and presentation_examples:
+            notes.append("版式及公开演示参考\n" + "\n".join(f"{item.title}\n{item.url}" for item in presentation_examples))
+        if notes and (frame := slide.notes_slide.notes_text_frame) is not None:
+            frame.text = "\n\n".join(notes)
         standard = page in standard_pages
         items = [item for item in layouts.text_boxes(slide_spec, theme, has_picture) if item.text]
         chart_position = scale_bounds(layouts.chart_box(theme, has_picture))
