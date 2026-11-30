@@ -11,7 +11,7 @@ from PIL import Image
 
 from ppt_agent.fonts import family_name
 from ppt_agent.layouts import FONT_NAME
-from ppt_agent.local_edits import build_local_operation, explicit_edit
+from ppt_agent.local_edits import build_local_operations, explicit_edit
 from ppt_agent.local_planner import LocalPlanner
 from ppt_agent.media import Illustration
 from ppt_agent.planner import ApiPlanner, Planner, PlanningError, ReplayPlanner
@@ -184,9 +184,9 @@ def propose_edit(
     objects = {(page.slide_id, shape.shape_id): shape
                for page in snapshot.slides for shape in page.shapes}
     if command := explicit_edit(request):
-        operation = build_local_operation(command, allowed, objects, snapshot)
+        operations = build_local_operations(command, allowed, objects, snapshot)
         patch = Patch(base_version_id=version.version_id, base_sha256=version.sha256,
-                      allowed=allowed, operations=[operation])
+                      allowed=allowed, operations=operations)
         return start_edit(store, patch, sources, font_path=font_path, font_index=font_index)
     builtin = isinstance(planner, ReplayPlanner) and planner.builtin_demo
     if builtin and ("标题" not in request or "图表" not in request or "survey_v2" not in sources):

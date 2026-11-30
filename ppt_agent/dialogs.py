@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from io import BytesIO
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 from ppt_agent import workflow
 from ppt_agent.media import IMAGE_EXTENSIONS, Illustration, SearchImage, fetch_illustration, normalize_image
@@ -13,6 +13,24 @@ from ppt_agent.mcp_tools import call_tools
 from ppt_agent.planner import ApiPlanner, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
 from ppt_agent.templates import TemplateLibrary
 from ppt_agent.themes import THEMES
+
+
+class ChoiceCheckbutton(ttk.Checkbutton):
+    """A single label carries the check mark, so state changes repaint one element."""
+
+    def __init__(self, parent, *, text, variable):
+        self.marks = []
+        for checked, disabled in ((False, False), (True, False), (False, True), (True, True)):
+            image = Image.new("RGBA", (18, 18))
+            drawing = ImageDraw.Draw(image)
+            color = "#8191a3" if disabled else "#1467b3"
+            drawing.rounded_rectangle((2, 2, 15, 15), radius=2, fill=color if checked else "white", outline=color)
+            if checked:
+                drawing.line([(5, 8), (8, 11), (13, 5)], fill="white", width=2)
+            self.marks.append(ImageTk.PhotoImage(image, master=parent))
+        empty, checked, disabled_empty, disabled_checked = self.marks
+        super().__init__(parent, style="Agent.TCheckbutton", variable=variable, text=f" {text}", compound="left",
+                         image=(empty, "disabled selected", disabled_checked, "disabled", disabled_empty, "selected", checked))
 
 
 def open_model_dialog(app):
@@ -377,7 +395,7 @@ class TemplateDialog:
         ttk.Entry(row, textvariable=self.query, width=34).pack(side="left")
         self.online = tk.BooleanVar(value=False)
         if app.online_ready:
-            ttk.Checkbutton(row, text="用在线模型优化排序", variable=self.online).pack(side="left", padx=6)
+            ChoiceCheckbutton(row, text="用在线模型优化排序", variable=self.online).pack(side="left", padx=6)
             ttk.Label(frame, text="在线排序会发送关键词、大纲标题和候选模板的名称、标签与版式。",
                       wraplength=590).pack(anchor="w")
         ttk.Button(row, text="搜索", command=self.refresh).pack(side="right")

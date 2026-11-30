@@ -84,6 +84,7 @@ class ShapeSnapshot(Contract):
     font_name: str | None = None
     font_families: list[str] = Field(default_factory=list)
     font_size_pt: float | None = None
+    run_font_sizes: list[int] = Field(default_factory=list)
     color: RGB | None = None
     image_sha256: str | None = None
     chart_type: str | None = None
@@ -108,7 +109,7 @@ class DeckSnapshot(Contract):
 
 
 SHA256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
-EditField = Literal["text", "font_families", "left", "top", "width", "height", "chart_series"]
+EditField = Literal["text", "font_families", "run_font_sizes", "left", "top", "width", "height", "chart_series"]
 Bounds = tuple[int, int, int, int]
 GEOMETRY_FIELDS = ("left", "top", "width", "height")
 
@@ -176,7 +177,23 @@ class SetFont(Contract):
     family: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=127)]
 
 
-EditOperation = Annotated[ReplaceText | MoveResize | UpdateChart | SetFont, Field(discriminator="op")]
+FontSize = Annotated[int, Field(ge=100, le=400000)]
+
+
+class SetFontSizes(Contract):
+    op: Literal["set_font_sizes"]
+    target: ObjectRef
+    expected_sizes: list[FontSize] = Field(min_length=1)
+    sizes: list[FontSize] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_sizes(self) -> Self:
+        if len(self.sizes) != len(self.expected_sizes) or self.sizes == self.expected_sizes:
+            raise ValueError("字号调整须保留原有文字片段，并至少改变一个片段的字号。")
+        return self
+
+
+EditOperation = Annotated[ReplaceText | MoveResize | UpdateChart | SetFont | SetFontSizes, Field(discriminator="op")]
 
 
 class Patch(Contract):
@@ -195,8 +212,8 @@ class TemplateApplication(Contract):
 class Change(Contract):
     target: ObjectRef
     field: EditField
-    before: str | int | ChartSeries | list[str]
-    after: str | int | ChartSeries | list[str]
+    before: str | int | ChartSeries | list[str] | list[int]
+    after: str | int | ChartSeries | list[str] | list[int]
 
 
 class CheckReport(Contract):

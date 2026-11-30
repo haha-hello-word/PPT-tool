@@ -230,6 +230,8 @@ def check_edit(
             shape[change.field] = change.after.model_dump() if isinstance(change.after, ChartSeries) else change.after
             if change.field == "font_families":
                 shape["font_name"] = change.after[0]
+            if change.field == "run_font_sizes":
+                shape["font_size_pt"] = change.after[0] / 100
     if expected != after.model_dump() or not changed_parts:
         raise ValueError("候选的结构差异与补丁不一致")
 
@@ -266,7 +268,16 @@ def check_edit(
                             excess=excess, unit="EMU²",
                         ))
     if font_path is not None:
-        findings.extend(_text_findings(after, affected, font_path, font_index, before))
+        resize_only = (
+            {change.target.key for change in changes if change.field == "run_font_sizes"}
+            - {change.target.key for change in changes if change.field != "run_font_sizes"}
+        )
+        pages = {slide.slide_id: page for page, slide in enumerate(after.slides, 1)}
+        for finding in _text_findings(after, affected, font_path, font_index, before):
+            if (finding.slide_id, finding.shape_id) in resize_only:
+                unverified.append(f"第 {pages[finding.slide_id]} 页对象 {finding.shape_id} 可能溢出。确认前请检查字号和文字框。")
+            else:
+                findings.append(finding)
     elif affected:
         unverified.append("文本排版测量")
     if any(change.field == "font_families" for change in changes):

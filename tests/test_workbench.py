@@ -82,6 +82,25 @@ def test_tk_workbench_offline_generate_edit_export_and_undo(monkeypatch, tmp_pat
         app.checkout(undo=True)
         _wait(app)
         assert app.store.active()[0] == original
+        app.objects.selection_clear(0, "end")
+        selected = tuple(i for i, shape in enumerate(app.before.slides[3].shapes) if shape.run_font_sizes)
+        assert len(selected) >= 2
+        for row in selected:
+            app.objects.selection_set(row)
+        app.objects.event_generate("<<ListboxSelect>>")
+        root.update()
+        app.edit_text.delete("1.0", "end")
+        app.edit_text.insert("1.0", "将文字放大500%")
+        assert not app.geometry_allowed.get()
+        app.edit_button.invoke()
+        _wait(app)
+        assert app.run_id and app.objects.curselection() == selected
+        assert "字号（pt）" in app.report.get("1.0", "end")
+        for row in selected:
+            before = app.before.slides[3].shapes[row]
+            after = app.after.slides[3].shapes[row]
+            assert after.run_font_sizes == [size * 6 for size in before.run_font_sizes]
+            assert after.bounds_emu == before.bounds_emu
     finally:
         app.close()
 
@@ -557,7 +576,12 @@ def test_external_chart_can_be_selected_highlighted_resized_and_updated(monkeypa
         app.objects.event_generate("<<ListboxSelect>>")
         root.update()
         assert marked(app.images[0]) and not app.chart_data_button.instate(["disabled"])
-        assert "Agent.checkmark" in ttk.Style(root).element_names()
+        layout = ttk.Style(root).layout("Agent.TCheckbutton")
+        assert len(layout) == 1
+        assert [name for name, _ in layout[0][1]["children"]] == ["Checkbutton.label"]
+        images = tuple(str(value) for value in app.geometry_check.cget("image"))
+        empty, checked, disabled_empty, disabled_checked = map(str, app.geometry_check.marks)
+        assert images == (empty, "disabled selected", disabled_checked, "disabled", disabled_empty, "selected", checked)
         app.geometry_check.invoke()
         assert app.geometry_allowed.get() and app.geometry_check.instate(["selected"])
         bounds = app.before.slides[3].shapes[row].bounds_emu

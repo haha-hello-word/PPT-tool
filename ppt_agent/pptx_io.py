@@ -30,6 +30,7 @@ from ppt_agent.template_design import (
 from ppt_agent.template_preview import background_design, shape_art, theme_palette
 from ppt_agent.themes import THEMES
 from ppt_agent.templates import BODY_TYPES, clear_example_slides, open_template, select_layout
+from ppt_agent.text_sizes import text_run_sizes
 from ppt_agent.schemas import ChartSeries, DeckSnapshot, DeckSpec, ShapeSnapshot, SlideSnapshot
 from ppt_agent.sources import SourceIndex, read_series, resolve_evidence
 
@@ -248,8 +249,8 @@ def _pending_output(output: Path):
         temporary.unlink(missing_ok=True)
 
 
-def _east_asian_family(run) -> str:
-    family = run._r.get_or_add_rPr().find(qn("a:ea"))
+def _typeface(properties, tag) -> str:
+    family = properties.find(qn(tag)) if properties is not None else None
     return family.get("typeface", "") if family is not None else ""
 
 
@@ -346,19 +347,20 @@ def _inspect_shape(shape) -> ShapeSnapshot:
     elif shape.has_text_frame:
         result.kind = "text"
         result.text = shape.text_frame.text
-        runs = [run for paragraph in shape.text_frame.paragraphs for run in paragraph.runs]
+        runs = text_run_sizes(shape)
         if runs:
             result.font_families = sorted({
                 family
-                for run in runs
-                for family in (run.font.name or "", _east_asian_family(run))
+                for run, _ in runs
+                for family in (_typeface(run.rPr, "a:latin"), _typeface(run.rPr, "a:ea"))
             })
-            run = runs[0]
-            result.font_name = run.font.name
-            if run.font.fill.type == MSO_FILL.SOLID and run.font.color.type == MSO_COLOR_TYPE.RGB:
-                result.color = tuple(run.font.color.rgb)
-            if run.font.size is not None:
-                result.font_size_pt = run.font.size.pt
+            first = runs[0][0].rPr
+            result.font_name = _typeface(first, "a:latin") or None
+            rgb = first.find(qn("a:solidFill") + "/" + qn("a:srgbClr")) if first is not None else None
+            if rgb is not None and len(rgb.get("val", "")) == 6:
+                result.color = tuple(bytes.fromhex(rgb.get("val")))
+            result.run_font_sizes = [size for _, size in runs]
+            result.font_size_pt = result.run_font_sizes[0] / 100
     return result
 
 

@@ -8,14 +8,14 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 from uuid import uuid4
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import ImageTk
 
 from ppt_agent import workflow
 from ppt_agent.dialogs import (
-    ImageDialog, TemplateDialog, open_chart_data_dialog, open_font_dialog, open_model_dialog, open_theme_dialog,
+    ChoiceCheckbutton, ImageDialog, TemplateDialog, open_chart_data_dialog, open_font_dialog, open_model_dialog, open_theme_dialog,
 )
 from ppt_agent.fonts import discover_font, family_name, select_index
-from ppt_agent.local_edits import ObjectScale, explicit_edit
+from ppt_agent.local_edits import ObjectScale, TextScale, explicit_edit
 from ppt_agent.local_planner import LocalPlanner
 from ppt_agent.mcp_tools import ToolError, call_tools
 from ppt_agent.retrieval import rank_passages
@@ -44,7 +44,7 @@ OBJECT_LABELS = {"text": ("▤", "文字"), "picture": ("▣", "图片"), "chart
 class Workbench:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("PPT Agent 0.8")
+        root.title("PPT Agent 0.9")
         root.geometry("1350x800")
         root.minsize(980, 680)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -107,29 +107,11 @@ class Workbench:
         style.map("Primary.TButton", background=[("active", "#174674")])
         style.configure("TButton", padding=(6, 4))
         style.configure("ApiNotice.TLabel", background="#e3f5ea", foreground="#155838", padding=(10, 6))
-        self._configure_checkmarks(style)
-
-    def _configure_checkmarks(self, style):
-        if "Agent.checkmark" in style.element_names():
-            return
-        images = []
-        for checked, disabled in ((False, False), (True, False), (False, True), (True, True)):
-            image = Image.new("RGBA", (18, 18))
-            painter = ImageDraw.Draw(image)
-            blue = "#8191a3" if disabled else "#1467b3"
-            painter.rounded_rectangle((1, 1, 16, 16), radius=3, fill=blue if checked else "#ffffff", outline=blue)
-            if checked:
-                painter.line([(4, 9), (7, 12), (13, 5)], fill="white", width=2)
-            images.append(ImageTk.PhotoImage(image, master=self.root))
-        # Keep the Tcl images alive for the shared theme in this Tk application.
-        self.root._root()._agent_checkmark_images = images
-        empty, checked, disabled_empty, disabled_checked = images
-        style.element_create("Agent.checkmark", "image", empty, ("disabled", "selected", disabled_checked),
-                             ("disabled", disabled_empty), ("selected", checked))
-        style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
-            ("Agent.checkmark", {"side": "left"}),
-            ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [("Checkbutton.label", {"sticky": "nswe"})]}),
+        style.layout("Agent.TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+            ("Checkbutton.label", {"sticky": "w"}),
         ]})])
+        style.configure("Agent.TCheckbutton", padding=(2, 3))
+        style.map("Agent.TCheckbutton", foreground=[("disabled", "#868686"), ("focus", "#0b5394")])
 
     def _build(self):
         toolbar = ttk.Frame(self.root, padding=10)
@@ -228,7 +210,7 @@ class Workbench:
         mode_options = ttk.Frame(tab)
         mode_options.pack(fill="x")
         self.demo_button = ttk.Button(mode_options, text="加载问卷演示材料", command=self.load_demo)
-        self.vision_button = ttk.Checkbutton(mode_options, text="在线识别所选图片内容", variable=self.read_pictures)
+        self.vision_button = ChoiceCheckbutton(mode_options, text="在线识别所选图片内容", variable=self.read_pictures)
         self.plan_button = ttk.Button(tab, text="生成大纲", command=self.plan)
         self.plan_button.pack(fill="x", pady=2)
         self.outline_view = tk.Text(tab, width=31, height=13, wrap="word", state="disabled")
@@ -258,14 +240,14 @@ class Workbench:
         self.objects.bind("<<ListboxSelect>>", lambda _: self._selection_changed())
         edit_options = ttk.Frame(tab)
         edit_options.pack(fill="x", pady=(0, 4))
-        self.geometry_check = ttk.Checkbutton(edit_options, text="允许所选对象移动或缩放", variable=self.geometry_allowed)
+        self.geometry_check = ChoiceCheckbutton(edit_options, text="允许所选对象移动或缩放", variable=self.geometry_allowed)
         self.geometry_check.pack(side="left")
         self.chart_data_button = ttk.Button(edit_options, text="更新图表数据…", command=self.choose_chart_data)
         self.chart_data_button.pack(side="right")
         ttk.Label(tab, text="改稿指令").pack(anchor="w")
         self.edit_text = tk.Text(tab, width=30, height=3, wrap="word")
         self.edit_text.pack(fill="x", pady=(2, 5))
-        ttk.Label(tab, text="例如：将图表缩小到 50%，或将图片放大 20%",
+        ttk.Label(tab, text="例如：将文字放大 20%，或将图表缩小到 50%",
                   wraplength=300).pack(anchor="w", pady=(0, 5))
         self.edit_button = ttk.Button(tab, text="生成改稿候选", command=self.edit, style="Primary.TButton")
         self.edit_button.pack(fill="x")
@@ -1022,11 +1004,15 @@ class Workbench:
                     raise ValueError(f"请只选中一个标有「{command.label}」的对象后再缩放。")
                 if not self.geometry_allowed.get():
                     raise ValueError(f"已选中{command.label}。请勾选「允许所选对象移动或缩放」。")
+            if isinstance(command, TextScale) and any(not shape.text or not shape.run_font_sizes for shape in selected):
+                raise ValueError("字号调整支持多选。请只选含文字的对象。")
             scopes = []
             for shape in selected:
                 fields = set()
                 if shape.kind == "text" and shape.text:
                     fields.add("text")
+                    if shape.run_font_sizes:
+                        fields.add("run_font_sizes")
                 if shape.chart_series:
                     fields.add("chart_series")
                 if self.geometry_allowed.get() and (shape.kind in {"picture", "chart"} or (generated and shape.text)):
@@ -1038,7 +1024,7 @@ class Workbench:
             if not scopes:
                 raise ValueError("所选对象没有可改字段。请选中文字或图表，或勾选图片或图表的缩放权限。")
             planner, paths = (LocalPlanner() if command else self._planner()), self.paths.copy()
-            font = self._font() if generated else {}
+            font = self._font() if generated or isinstance(command, TextScale) else {}
         except Exception as exc:
             self._error(exc)
             return
@@ -1076,10 +1062,14 @@ class Workbench:
             self.run_id = run_id
             ids = {change.target.shape_id for change in report.changes if change.target.slide_id == before.slides[page].slide_id}
             self._display(before, after, page, ids)
-            changes = [
-                f"{c.target.slide_id}/{c.target.shape_id} {c.field}\n"
-                f"{c.before}\n→ {c.after}" for c in report.changes
-            ]
+            changes = []
+            for change in report.changes:
+                field, old, new = change.field, change.before, change.after
+                if field == "run_font_sizes":
+                    field = "字号（pt）"
+                    old = "、".join(f"{size / 100:g}" for size in dict.fromkeys(old))
+                    new = "、".join(f"{size / 100:g}" for size in dict.fromkeys(new))
+                changes.append(f"{change.target.slide_id}/{change.target.shape_id} {field}\n{old}\n→ {new}")
             if report.summary:
                 changes.insert(0, report.summary)
             changes.append("受影响文件部件\n" + "\n".join(report.changed_parts))

@@ -17,10 +17,11 @@ from pptx.oxml.ns import qn
 from ppt_agent.pptx_io import _inspect_shape, _pending_output, inspect_deck, set_run_family
 from ppt_agent.qa import check_edit
 from ppt_agent.schemas import (
-    Change, ChartSeries, CheckReport, MoveResize, Patch, ReplaceText, SetFont, UpdateChart,
+    Change, ChartSeries, CheckReport, MoveResize, Patch, ReplaceText, SetFont, SetFontSizes, UpdateChart,
 )
 from ppt_agent.sources import SourceIndex, read_series
 from ppt_agent.template_design import is_embedded_picture
+from ppt_agent.text_sizes import text_run_sizes
 
 
 def _replace(slide, shape, operation: ReplaceText, generated: bool):
@@ -56,6 +57,8 @@ def _verify_external_slide(original: bytes, candidate: bytes, approved) -> None:
             raise ValueError("外部文稿的目标节点与预期不一致")
         if field == "font":
             set_run_family(original_node, replacement)
+        elif field == "font_size":
+            original_node.get_or_add_rPr().set("sz", str(replacement))
         elif field == "text":
             original_node.text = replacement
         else:
@@ -78,6 +81,21 @@ def _set_font(slide, shape, operation: SetFont):
     return Change(
         target=operation.target, field="font_families", before=current.font_families, after=[operation.family],
     ), paths
+
+
+def _set_font_sizes(slide, shape, operation: SetFontSizes):
+    if not shape.has_text_frame or not shape.text.strip():
+        raise ValueError("字号调整需要选中有文字的文本框。")
+    runs = text_run_sizes(shape)
+    if [size for _, size in runs] != operation.expected_sizes:
+        raise ValueError("文字当前字号与补丁前置条件不符。")
+    edits = []
+    tree = slide.element.getroottree()
+    for (run, old), new in zip(runs, operation.sizes, strict=True):
+        if old != new:
+            edits.append((tree.getelementpath(run), "font_size", new))
+            run.get_or_add_rPr().set("sz", str(new))
+    return Change(target=operation.target, field="run_font_sizes", before=operation.expected_sizes, after=operation.sizes), edits
 
 
 def _move(shape, operation: MoveResize) -> list[Change]:
@@ -183,6 +201,8 @@ def _authorized(patch: Patch) -> None:
             fields = ["text"]
         elif isinstance(operation, SetFont):
             fields = ["font_families"]
+        elif isinstance(operation, SetFontSizes):
+            fields = ["run_font_sizes"]
         elif isinstance(operation, MoveResize):
             fields = operation.changes()
         else:
@@ -190,7 +210,7 @@ def _authorized(patch: Patch) -> None:
         for field in fields:
             key = (operation.target.key, field)
             if key not in allowed:
-                names = {"text": "文字", "chart_series": "图表数据", "font_families": "字体"}
+                names = {"text": "文字", "chart_series": "图表数据", "font_families": "字体", "run_font_sizes": "字号"}
                 name = names.get(field, "位置或尺寸")
                 raise ValueError(f"改稿超出授权范围。请选择要改的对象并允许「{name}」修改后重试。")
             if key in used:
@@ -222,7 +242,7 @@ def apply_patch(
             raise ValueError(f"找不到目标对象：{operation.target.key}")
         slide, shape = targets[operation.target.key]
         external_resize = not generated and isinstance(operation, MoveResize) and (is_embedded_picture(shape) or shape.has_chart)
-        if not generated and not (isinstance(operation, (ReplaceText, SetFont, UpdateChart)) or external_resize):
+        if not generated and not (isinstance(operation, (ReplaceText, SetFont, SetFontSizes, UpdateChart)) or external_resize):
             raise ValueError("外部文稿支持文字、字体、顶层内嵌图片和原生图表的指定修改。")
         if isinstance(operation, ReplaceText):
             change, node_path, replacement = _replace(slide, shape, operation, generated)
@@ -240,6 +260,13 @@ def apply_patch(
                 external_edits.setdefault(part_name, []).extend(
                     (path, "font", operation.family) for path in paths
                 )
+        elif isinstance(operation, SetFontSizes):
+            change, edits = _set_font_sizes(slide, shape, operation)
+            changes.append(change)
+            part_name = str(slide.part.partname).lstrip("/")
+            parts[part_name] = slide.part
+            if not generated:
+                external_edits.setdefault(part_name, []).extend(edits)
         elif isinstance(operation, MoveResize):
             part_name = str(slide.part.partname).lstrip("/")
             if external_resize:
@@ -280,5 +307,6 @@ def apply_patch(
                 _verify_workbook(candidate.read(name), series)
         return check_edit(
             before, inspect_deck(temporary), changes, sorted(changed_parts),
-            font_path=font_path if generated else None, font_index=font_index, generated=generated,
+            font_path=font_path if generated or any(isinstance(op, SetFontSizes) for op in patch.operations) else None,
+            font_index=font_index, generated=generated,
         )
