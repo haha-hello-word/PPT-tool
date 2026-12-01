@@ -72,7 +72,7 @@ class SlideSpec(Contract):
 
 class DeckSpec(Contract):
     theme: ThemeName = "course"
-    slides: list[SlideSpec] = Field(min_length=4, max_length=10)
+    slides: list[SlideSpec] = Field(min_length=4, max_length=20)
 
 
 class ShapeSnapshot(Contract):
@@ -234,17 +234,18 @@ class Brief(Contract):
     topic: Text
     audience: Text
     minutes: int = Field(ge=1, le=90)
-    slide_count: int = Field(ge=4, le=10)
+    slide_count: int | None = Field(default=None, ge=4, le=20)
 
 
 class OutlineItem(Contract):
     title: Text
     message: Text
     points: list[Text] = Field(default_factory=list, max_length=6)
+    template_role: Literal["agenda", "divider"] | None = None
 
 
 class Outline(Contract):
-    slides: list[OutlineItem] = Field(min_length=4, max_length=10)
+    slides: list[OutlineItem] = Field(min_length=4, max_length=20)
     missing: list[Text] = Field(default_factory=list)
 
 

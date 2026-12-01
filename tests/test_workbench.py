@@ -437,12 +437,19 @@ def test_workbench_uses_docx_and_replay_in_separate_modes(monkeypatch, tmp_path)
         app.choose_materials()
         _wait(app)
         assert app.mode.get() == LOCAL and app.brief_vars["topic"].get() == "校园调研"
+        from ppt_agent.templates import TemplateLibrary
+        from test_v1 import template_bytes
+
+        library = TemplateLibrary(tmp_path / "template-library")
+        template = tmp_path / "校园课件.pptx"
+        template.write_bytes(template_bytes())
+        app.set_template(library.root, library.import_file(template))
         app.plan()
         _wait(app)
         app.generate()
         _wait(app)
         assert not errors and len(app.after.slides) == 6
-        assert "27 项调查" in app.after.slides[1].shapes[1].text
+        assert any("27 项调查" in (shape.text or "") for shape in app.after.slides[1].shapes)
         old_replay = app.replay_file.get()
         monkeypatch.setattr("ppt_agent.app.filedialog.askopenfilename", lambda **kwargs: str(document))
         app.choose_replay()
@@ -459,6 +466,7 @@ def test_workbench_uses_docx_and_replay_in_separate_modes(monkeypatch, tmp_path)
         app.choose_materials()
         _wait(app)
         assert app.mode.get() == OFFLINE and app.replay_file.get() == str(custom)
+        app.set_template(None, None)
         app.plan()
         _wait(app)
         app.generate()

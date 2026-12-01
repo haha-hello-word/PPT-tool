@@ -22,13 +22,14 @@ class SearchImage(BaseModel):
     title: str
     creator: str
     license: str
-    license_url: HttpUrl
+    license_url: HttpUrl | None = None
     source_url: HttpUrl
     image_url: HttpUrl
+    provider: str = "Wikimedia Commons"
 
     @property
     def credit(self) -> str:
-        return " · ".join(piece for piece in (self.creator, self.license, "Wikimedia Commons") if piece)
+        return " · ".join(dict.fromkeys(piece for piece in (self.creator, self.license, self.provider) if piece))
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,11 @@ def search_images(query: str, limit: int = 6) -> list[SearchImage]:
 
 def fetch_illustration(result: SearchImage) -> Illustration:
     url = str(result.image_url)
+    if result.provider == "中国网站":
+        from ppt_agent.china_search import download_image
+
+        pixels, _ = normalize_image(download_image(url, MAX_IMAGE))
+        return Illustration(pixels, result.title, result.credit, str(result.source_url))
     if not _wikimedia_file(url):
         raise ValueError("图片下载地址不属于 Wikimedia")
     with urlopen(Request(url, headers=HEADERS), timeout=12) as response:
@@ -128,4 +134,19 @@ def fetch_illustration(result: SearchImage) -> Illustration:
             raise ValueError("图片下载重定向超出 Wikimedia")
         data = response.read(MAX_IMAGE + 1)
     pixels, _ = normalize_image(data)
-    return Illustration(pixels, result.title, result.credit, str(result.source_url), str(result.license_url))
+    return Illustration(pixels, result.title, result.credit, str(result.source_url),
+                        str(result.license_url) if result.license_url else "")
+
+
+def search_china_images(query, limit=8):
+    from ppt_agent.china_search import search_china
+
+    results = {}
+    for item in search_china(query, images=True):
+        for url in item.images:
+            if url not in results:
+                results[url] = SearchImage(title=item.title, creator=item.publisher, license="授权待核对",
+                                           source_url=item.url, image_url=url, provider="中国网站")
+            if len(results) >= limit:
+                return list(results.values())
+    return list(results.values())

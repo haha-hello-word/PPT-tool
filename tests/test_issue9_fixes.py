@@ -152,7 +152,7 @@ def test_web_evidence_and_native_notes_in_both_planners(monkeypatch, tmp_path, o
         return [{"title": "File:CPU presentation slides.pdf", "snippet": "<b>Slides</b>"}]
 
     monkeypatch.setattr(web_research, "_search", search)
-    research = web_research.research_topic("CPU 参数")
+    research = web_research.research_topic("CPU 参数", include_china=False)
     assert not research.missing and len(research.examples) == 2
     assert {host for host, _ in requested} == {"zh.wikipedia.org", "commons.wikimedia.org"}
     material = tmp_path / "private-notes.md"
@@ -191,7 +191,7 @@ def test_network_failure_leaves_local_materials_usable(monkeypatch, tmp_path):
         raise TimeoutError("search timeout")
 
     monkeypatch.setattr(web_research, "_search", unavailable)
-    research = web_research.research_topic("CPU 参数")
+    research = web_research.research_topic("CPU 参数", include_china=False)
     assert not research.sources and len(research.missing) == 2
     assert research.examples == (web_research.LAYOUT_REFERENCE,)
     material = tmp_path / "notes.md"

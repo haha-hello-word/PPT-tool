@@ -6,7 +6,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 from tempfile import NamedTemporaryFile
@@ -22,6 +22,24 @@ from ppt_agent.schemas import TemplateRanking
 PRESENTATION_TYPE = b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
 TEMPLATE_TYPE = b"application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"
 TEMPLATE_EXTENSIONS = {".pptx", ".potx"}
+STYLE_KEYWORDS = {
+    "卡通校园": ("卡通", "开学", "校园", "课件", "教学", "插画", "教育"),
+    "人物演讲": ("雷军", "人物", "演讲", "路演", "竞选", "自我介绍"),
+    "学术答辩": ("学术", "答辩", "论文", "科研", "实验", "研究"),
+    "商务汇报": ("商务", "汇报", "商业计划", "融资", "工作总结", "运营", "财务", "品牌"),
+    "科技产品": ("科技", "产品", "蓝色科技", "人工智能", "工程", "数字化"),
+}
+STYLE_MARK = "[风格:{}]"
+
+
+def template_style(name: str, keywords: str = "") -> str:
+    for label in STYLE_KEYWORDS:
+        if STYLE_MARK.format(label) in keywords:
+            return label
+    value = name + " " + keywords
+    matches = {label: sum(len(word) for word in words if word in value) for label, words in STYLE_KEYWORDS.items()}
+    best = max(matches, key=matches.get)
+    return best if matches[best] else "未分类"
 
 
 def open_template(raw: bytes):
@@ -61,8 +79,13 @@ class Template:
     keywords: str
     source_path: str = ""
 
+    @property
+    def style(self) -> str:
+        return template_style(self.name, self.keywords)
+
     def model_info(self) -> dict:
-        return {"id": self.id, "name": self.name, "layouts": self.layouts, "keywords": self.keywords[:600]}
+        return {"id": self.id, "name": self.name, "layouts": self.layouts, "keywords": self.keywords[:600],
+                "style": self.style}
 
 
 def _tokens(text: str) -> set[str]:
@@ -93,6 +116,24 @@ class TemplateLibrary:
     def import_file(self, path: Path, keywords: str = "") -> Template:
         return self._register(path, keywords)
 
+    def import_archive(self, path: Path, keywords: str = "") -> tuple[list[Template], list[str]]:
+        entries, errors = [], []
+        try:
+            with ZipFile(path) as archive:
+                for item in archive.infolist():
+                    member = PurePosixPath(item.filename.replace("\\", "/"))
+                    if (item.is_dir() or member.suffix.lower() not in TEMPLATE_EXTENSIONS
+                        or member.name.startswith(("~$", "._")) or "__MACOSX" in member.parts):
+                        continue
+                    tokens = " ".join([keywords, *member.parent.parts]).strip()
+                    try:
+                        entries.append(self._register_bytes(Path(member.name), archive.read(item), tokens))
+                    except (OSError, ValueError, BadZipFile, RuntimeError, NotImplementedError) as exc:
+                        errors.append(f"{member.name}：{exc}")
+        except BadZipFile as exc:
+            raise ValueError("请选择可解压的 ZIP 模板包") from exc
+        return entries, errors
+
     def scan(self) -> tuple[int, list[str]]:
         """Discover files in place, leaving managed copies and PowerPoint lock files alone."""
         indexed = 0
@@ -115,7 +156,9 @@ class TemplateLibrary:
     def _register(self, path: Path, keywords: str, source_path: str = "") -> Template:
         if path.suffix.lower() not in TEMPLATE_EXTENSIONS:
             raise ValueError("模板库支持 .pptx 和 .potx")
-        raw = path.read_bytes()
+        return self._register_bytes(path, path.read_bytes(), keywords, source_path)
+
+    def _register_bytes(self, path: Path, raw: bytes, keywords: str, source_path: str = "") -> Template:
         digest = sha256(raw).hexdigest()
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -130,7 +173,10 @@ class TemplateLibrary:
                         self._write_asset(target, raw)
                 elif self._asset_path(known).is_file():
                     source_path = known.source_path
-                merged = " ".join(dict.fromkeys((known.keywords + " " + keywords).split()))
+                previous = known.keywords
+                if any(STYLE_MARK.format(label) in keywords for label in STYLE_KEYWORDS):
+                    previous = re.sub(r"\[风格:[^\]]+\]", "", previous)
+                merged = " ".join(dict.fromkeys((previous + " " + keywords).split()))
                 if (merged, source_path) != (known.keywords, known.source_path):
                     db.execute("UPDATE templates SET keywords = ?, source_path = ? WHERE id = ?",
                                (merged, source_path, digest))
@@ -170,11 +216,12 @@ class TemplateLibrary:
 
     def search(
         self, query: str, *, planner: ApiPlanner | None = None, context: str = "", online_failure=None,
+        style: str | None = None,
     ) -> list[Template]:
         terms = _tokens(query)
         with closing(sqlite3.connect(self.database)) as db:
             entries = [self._entry(row) for row in db.execute("SELECT * FROM templates ORDER BY name, id")]
-        entries = [entry for entry in entries if self._asset_path(entry).is_file()]
+        entries = [entry for entry in entries if self._asset_path(entry).is_file() and (not style or entry.style == style)]
 
         def score(entry):
             title = sum(len(word) for word in terms & _tokens(entry.name))

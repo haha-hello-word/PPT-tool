@@ -103,7 +103,7 @@ def _text_layout(text, font, width, size):
     return lines, spacing, height, max(font.getlength(line) for line in lines)
 
 
-def fitting_font_sizes(snapshot, findings, font_path, font_index) -> dict[tuple[int, str], int]:
+def fitting_font_sizes(snapshot, findings, font_path, font_index, *, minimum=9) -> dict[tuple[int, str], int]:
     """Return smaller native font sizes for overflow, keeping the original text."""
     if font_path is None:
         return {}
@@ -116,7 +116,7 @@ def fitting_font_sizes(snapshot, findings, font_path, font_index) -> dict[tuple[
             if (slide.slide_id, shape.shape_id) not in overflow:
                 continue
             width, height = (round(value * scale) for value in shape.bounds_emu[2:])
-            for points in range(int(shape.font_size_pt) - 1, 8, -1):
+            for points in range(int(shape.font_size_pt) - 1, minimum - 1, -1):
                 size = max(1, round(points * EMU_PER_POINT * scale))
                 font = ImageFont.truetype(BytesIO(data), size, index=font_index)
                 _, _, used_height, used_width = _text_layout(shape.text, font, width, size)
