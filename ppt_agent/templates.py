@@ -62,9 +62,13 @@ class Template:
     keywords: str
     source_path: str = ""
     slide_count: int = 0
+    search_text: str | None = None
 
     @property
     def category(self):
+        parts = Path(self.source_path).parts
+        if len(parts) > 1:
+            return parts[0]
         return self._pilot_metadata[0]
 
     @property
@@ -77,7 +81,7 @@ class Template:
 
     def model_info(self) -> dict:
         return {"id": self.id, "name": self.display_name, "category": self.category,
-                "layouts": self.layouts, "keywords": self.keywords[:600]}
+                "layouts": self.layouts, "keywords": (self.keywords + " " + (self.search_text or "")).strip()[:600]}
 
 
 def _tokens(text: str) -> set[str]:
@@ -85,6 +89,18 @@ def _tokens(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]+|[\u3400-\u9fff]", lower)) | set(
         re.findall(r"(?=([\u3400-\u9fff]{2}))", lower)
     )
+
+
+def _search_text(deck):
+    excerpts = {}
+    for page in list(deck.slides)[:3]:
+        for shape in page.shapes:
+            if shape.has_text_frame:
+                for line in shape.text.splitlines():
+                    text = " ".join(line.split())
+                    if 2 <= len(text) <= 100:
+                        excerpts[text] = None
+    return " ".join(excerpts)[:900]
 
 
 class TemplateLibrary:
@@ -106,6 +122,13 @@ class TemplateLibrary:
                 db.execute("ALTER TABLE templates ADD COLUMN source_path TEXT NOT NULL DEFAULT ''")
             if "slide_count" not in {column[1] for column in db.execute("PRAGMA table_info(templates)")}:
                 db.execute("ALTER TABLE templates ADD COLUMN slide_count INTEGER NOT NULL DEFAULT 0")
+            if "search_text" not in {column[1] for column in db.execute("PRAGMA table_info(templates)")}:
+                db.execute("ALTER TABLE templates ADD COLUMN search_text TEXT")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS scanned_files (
+                    path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified INTEGER NOT NULL, id TEXT NOT NULL
+                )
+            """)
 
     def import_file(self, path: Path, keywords: str = "") -> Template:
         return self._register(path, keywords)
@@ -114,6 +137,15 @@ class TemplateLibrary:
         """Discover files in place, leaving managed copies and PowerPoint lock files alone."""
         indexed = 0
         errors = []
+        with closing(sqlite3.connect(self.database)) as db:
+            cache = {
+                path: (size, modified, self._entry(row))
+                for path, size, modified, *row in db.execute("""
+                    SELECT s.path, s.size, s.modified, t.*
+                    FROM scanned_files s JOIN templates t ON s.id = t.id
+                """)
+            }
+        fingerprints = []
         for directory, folders, names in os.walk(self.root, onerror=lambda error: errors.append(str(error))):
             folder = Path(directory)
             folders[:] = sorted(name for name in folders
@@ -122,11 +154,22 @@ class TemplateLibrary:
                 path = folder / name
                 if name.startswith("~$") or path.suffix.lower() not in TEMPLATE_EXTENSIONS or path.is_symlink():
                     continue
+                relative = path.relative_to(self.root).as_posix()
                 try:
-                    self._register(path, "", path.relative_to(self.root).as_posix())
+                    stat = path.stat()
+                    fingerprint = (stat.st_size, stat.st_mtime_ns)
+                    cached = cache.get(relative)
+                    if (cached and cached[:2] == fingerprint and cached[2].search_text is not None
+                            and self._asset_path(cached[2]).is_file()):
+                        entry = cached[2]
+                    else:
+                        entry = self._register(path, "", relative)
+                    fingerprints.append((relative, *fingerprint, entry.id))
                     indexed += 1
                 except (OSError, ValueError, KeyError, XMLSyntaxError) as exc:
-                    errors.append(f"{path.relative_to(self.root)}：{exc}")
+                    errors.append(f"{relative}：{exc}")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.executemany("INSERT OR REPLACE INTO scanned_files VALUES (?, ?, ?, ?)", fingerprints)
         return indexed, errors
 
     def _register(self, path: Path, keywords: str, source_path: str = "") -> Template:
@@ -145,17 +188,23 @@ class TemplateLibrary:
                     target = self.assets / known.filename
                     if not target.is_file() or sha256(target.read_bytes()).hexdigest() != digest:
                         self._write_asset(target, raw)
-                elif self._asset_path(known).is_file():
+                elif self._asset_path(known).is_file() and not (
+                    len(Path(source_path).parts) > 1 and len(Path(known.source_path).parts) < 2
+                ):
                     source_path = known.source_path
                 merged = " ".join(dict.fromkeys((known.keywords + " " + keywords).split()))
                 if (merged, source_path) != (known.keywords, known.source_path):
                     db.execute("UPDATE templates SET keywords = ?, source_path = ? WHERE id = ?",
                                (merged, source_path, digest))
                 slide_count = known.slide_count
-                if not slide_count:
-                    slide_count = len(open_template(raw).slides)
-                    db.execute("UPDATE templates SET slide_count = ? WHERE id = ?", (slide_count, digest))
-                return self._entry((*old[:5], merged, source_path, slide_count))
+                search_text = known.search_text
+                if search_text is None:
+                    deck = open_template(raw)
+                    slide_count = len(deck.slides)
+                    search_text = _search_text(deck)
+                    db.execute("UPDATE templates SET slide_count = ?, search_text = ? WHERE id = ?",
+                               (slide_count, search_text, digest))
+                return self._entry((*old[:5], merged, source_path, slide_count, search_text))
             deck = open_template(raw)
             layouts = tuple(dict.fromkeys(
                 layout.name for master in deck.slide_masters for layout in master.slide_layouts
@@ -170,12 +219,13 @@ class TemplateLibrary:
             if not source_path:
                 self._write_asset(self.assets / filename, raw)
             slide_count = len(deck.slides)
-            db.execute("INSERT INTO templates VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (
+            search_text = _search_text(deck)
+            db.execute("INSERT INTO templates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
                 digest, path.stem, filename, len(deck.slide_masters), json.dumps(layouts, ensure_ascii=False),
-                keywords, source_path, slide_count,
+                keywords, source_path, slide_count, search_text,
             ))
             return Template(digest, path.stem, filename, len(deck.slide_masters), layouts, keywords, source_path,
-                            slide_count)
+                            slide_count, search_text)
 
     def _write_asset(self, target: Path, raw: bytes) -> None:
         with NamedTemporaryFile(dir=self.assets, delete=False) as file:
@@ -188,8 +238,9 @@ class TemplateLibrary:
 
     @staticmethod
     def _entry(row) -> Template:
-        key, name, filename, masters, layouts, keywords, source_path, slide_count = row
-        return Template(key, name, filename, masters, tuple(json.loads(layouts)), keywords, source_path, slide_count)
+        key, name, filename, masters, layouts, keywords, source_path, slide_count, search_text = row
+        return Template(key, name, filename, masters, tuple(json.loads(layouts)), keywords, source_path, slide_count,
+                        search_text)
 
     def recommend_category(self, topic: str, audience: str, planner: ApiPlanner) -> TemplateCategoryRecommendation:
         categories: dict[str, list[str]] = {}
@@ -211,6 +262,9 @@ class TemplateLibrary:
             raise PlanningError("在线模型返回了模板库中不存在的分类")
         return recommendation
 
+    def categories(self) -> tuple[str, ...]:
+        return tuple(sorted({entry.category for entry in self.search("")} - {UNCATEGORIZED}))
+
     def search(
         self, query: str, *, category: str | None = None, planner: ApiPlanner | None = None, context: str = "",
         online_failure=None,
@@ -224,11 +278,11 @@ class TemplateLibrary:
         def score(entry):
             title = sum(len(word) for word in terms & _tokens(entry.name + " " + entry.display_name))
             detail = sum(len(word) for word in terms & _tokens(
-                entry.keywords + " " + entry.category + " " + " ".join(entry.layouts)))
+                " ".join((entry.keywords, entry.category, " ".join(entry.layouts), entry.search_text or ""))))
             return 3 * title + detail
 
         entries = sorted(entries, key=score, reverse=True)
-        if terms and category is not None:
+        if terms and (category is not None or planner is None):
             entries = [entry for entry in entries if score(entry)]
         if planner is None or not query.strip() or len(entries) < 2:
             return entries

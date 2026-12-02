@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import shutil
+from PIL import Image
 
 from ppt_agent.templates import open_template
 from ppt_agent.template_profiles import profile_for
@@ -87,6 +88,13 @@ def _sample_data(shape):
     return bool(shape.HasChart or shape.HasTable or shape.HasSmartArt or shape.Type in (7, 10, 12))
 
 
+def _media_flags(shape):
+    kind = int(shape.Type)
+    slot = kind == 14 and int(shape.PlaceholderFormat.Type) == 18
+    filled = slot and int(shape.PlaceholderFormat.ContainedType) in (11, 13)
+    return kind in (11, 13, 16) or filled, slot and not filled
+
+
 def inspect_template(path: Path, directory: Path, *, previews_only=False):
     directory.mkdir(parents=True, exist_ok=True)
     with _presentation(path, readonly=True) as deck:
@@ -103,10 +111,13 @@ def inspect_template(path: Path, directory: Path, *, previews_only=False):
             objects = []
             for key, shape in _objects(slide.Shapes):
                 text = _actual_text(shape)
+                protected, slot = _media_flags(shape)
                 objects.append({
                     "id": key, "name": str(shape.Name), "text": text[:300],
                     "editable_text": bool(shape.HasTextFrame), "group": shape.Type == 6,
                     "sample_data": _sample_data(shape),
+                    "protected_media": protected,
+                    "picture_slot": slot,
                     "bounds": [round(float(getattr(shape, attr)), 1) for attr in ("Left", "Top", "Width", "Height")],
                 })
             pages[index] = objects
@@ -168,32 +179,46 @@ def _edit(slide, page, *, omit_shapes=(), omit_indices=()):
             shapes[operation.target].Delete()
             deleted.add(operation.target)
     for index in omit_indices:
-        if str(index) not in deleted:
+        if str(index) not in deleted and not _media_flags(shapes[str(index)])[0]:
             shapes[str(index)].Delete()
     if omit_shapes:
         for index in range(slide.Shapes.Count, 0, -1):
             shape = slide.Shapes.Item(index)
-            if shape.Name in omit_shapes:
+            if shape.Name in omit_shapes and not _media_flags(shape)[0]:
                 shape.Delete()
     for _, shape in _objects(slide.NotesPage.Shapes):
         if _actual_text(shape) and shape.Type == 14 and shape.PlaceholderFormat.Type == 2:
             shape.TextFrame.TextRange.Text = ""
 
 
-def build_native(source: Path, target: Path, pages):
+def _add_picture(slide, attachment):
+    path, bounds, label, credit, url, license_url = attachment
+    x, y, w, h = bounds
+    with Image.open(path) as bitmap:
+        scale = min(w / bitmap.width, h / bitmap.height)
+        width, height = bitmap.width * scale, bitmap.height * scale
+    shape = slide.Shapes.AddPicture(str(path.resolve()), 0, -1,
+                                   x + (w - width) / 2, y + (h - height) / 2, width, height)
+    shape.Name = "页面配图"
+    shape.AlternativeText = "\n".join(filter(None, (label, credit, url, license_url)))
+
+
+def build_native(source: Path, target: Path, pages, *, pictures=None):
     working = target.with_suffix(".working.pptx")
     shutil.copyfile(source, working)
     profile = profile_for(source)
     try:
         with _presentation(working, readonly=False) as deck:
             original = [int(deck.Slides.Item(i).SlideID) for i in range(1, deck.Slides.Count + 1)]
-            for page in pages:
+            for index, page in enumerate(pages, 1):
                 duplicate = deck.Slides.FindBySlideID(original[page.source_page - 1]).Duplicate().Item(1)
                 duplicate.MoveTo(deck.Slides.Count)
                 duplicate.SlideShowTransition.Hidden = 0
                 region = profile.pages.get(page.source_page) if profile else None
                 _edit(duplicate, page, omit_shapes=region.omit_shapes if region else (),
                       omit_indices=region.omit_indices if region else ())
+                if pictures and index in pictures:
+                    _add_picture(duplicate, pictures[index])
             for slide_id in reversed(original):
                 deck.Slides.FindBySlideID(slide_id).Delete()
             deck.Save()

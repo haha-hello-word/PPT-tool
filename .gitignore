@@ -44,5 +44,10 @@ output/
 # 分享包自带的模板库与示例演示需要纳入仓库
 !PPT模板库/
 !PPT模板库/*.pptx
+PPT模板库/template-catalog.sqlite3*
+PPT模板库/files/
+!ppt_agent/demo_assets/*.pptx
+!项目介绍/
+!项目介绍/*.pptx
 !新生适应指南PPT/
 !新生适应指南PPT/*.pptx

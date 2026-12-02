@@ -28,5 +28,8 @@ test = ["pytest>=8"]
 [tool.setuptools.packages.find]
 include = ["ppt_agent*"]
 
+[tool.setuptools.package-data]
+ppt_agent = ["demo_assets/*.json", "demo_assets/*.png", "demo_assets/*.pptx"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

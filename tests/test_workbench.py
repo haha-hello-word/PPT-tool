@@ -24,6 +24,201 @@ def _wait(app):
     assert not app.busy
 
 
+def test_clipboard_image_reopens_from_library_and_inserts_into_version(monkeypatch, tmp_path):
+    from tkinter import ttk
+    from zipfile import ZipFile
+
+    from PIL import Image
+    from pptx import Presentation
+
+    from ppt_agent.workflow import initialize
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    monkeypatch.setenv("PPT_AGENT_IMAGE_DIR", str(tmp_path / "library"))
+    monkeypatch.setattr("ppt_agent.media.ImageGrab.grabclipboard", lambda: Image.new("RGB", (320, 200), "#235983"))
+    app = Workbench(root)
+
+    def dialog():
+        return next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+
+    def find(container, kind, **options):
+        for widget in container.winfo_children():
+            if isinstance(widget, kind) and all(widget[key] == value for key, value in options.items()):
+                return widget
+            if result := find(widget, kind, **options):
+                return result
+        return None
+
+    try:
+        app.open_images()
+        window = dialog()
+        find(window, ttk.Button, text="粘贴图片／截图").invoke()
+        find(window, ttk.Button, text="存入素材库").invoke()
+        assert len(app.image_library.entries()) == 1
+        window.destroy()
+
+        presentation = Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[5])
+        slide.shapes.title.text = "外部文稿的标题"
+        source = tmp_path / "external.pptx"
+        presentation.save(source)
+        with ZipFile(source, "a") as package:
+            package.writestr("unreferenced/demo.txt", b"preserve this original part")
+        store = initialize(tmp_path / "project", source, generated=False)
+        original, _ = store.active()
+        app._opened(store)
+        app.insert_picture_button.invoke()
+        window = dialog()
+        selector = next(widget for row in window.winfo_children()[0].winfo_children()
+                        for widget in row.winfo_children() if isinstance(widget, ttk.Combobox)
+                        and "剪贴板截图" in widget["values"])
+        selector.current(0)
+        selector.event_generate("<<ComboboxSelected>>")
+        find(window, ttk.Button, text="生成插图候选").invoke()
+        _wait(app)
+        assert store.active()[0] == original
+        path, _ = store.pending_file(app.run_id)
+        with ZipFile(path) as package:
+            assert package.read("unreferenced/demo.txt") == b"preserve this original part"
+        assert [shape.kind for shape in app.after.slides[0].shapes] == ["text", "picture"]
+        app.confirm()
+        _wait(app)
+        confirmed, _ = store.active()
+        assert confirmed != original
+        assert "插入图片" in app.history.get()
+        app.checkout(undo=True)
+        _wait(app)
+        assert store.active()[0] == original
+    finally:
+        app.close()
+
+
+def test_product_demo_plays_prebuilt_steps_and_exports_without_submitting_work(monkeypatch, tmp_path):
+    from tkinter import ttk
+
+    from ppt_agent.product_demo import STEPS
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    app = Workbench(root)
+    output = tmp_path / "演示成品.pptx"
+
+    def unexpected_work(*args, **kwargs):
+        pytest.fail("预制演示提交了后台任务")
+
+    monkeypatch.setattr(app, "_submit", unexpected_work)
+    monkeypatch.setattr("ppt_agent.product_demo.filedialog.asksaveasfilename", lambda **_: str(output))
+    try:
+        app.open_product_demo()
+        demo = app.product_demo
+        for index in range(len(STEPS)):
+            root.update()
+            assert demo.step == index and not app.busy
+            if index < len(STEPS) - 1:
+                demo.next_button.invoke()
+        export = next(child for child in demo.content.winfo_children() if isinstance(child, ttk.Button))
+        export.invoke()
+        deck = inspect_deck(output)
+        assert len(deck.slides) == 6
+        chart = next(shape.chart_series for shape in deck.slides[3].shapes if shape.kind == "chart")
+        assert dict(zip(chart.categories, chart.values, strict=True)) == demo.data["chart_after"]
+        assert app.draft is None and app.outline is None
+    finally:
+        app.close()
+
+
+def test_editable_outline_drives_generated_titles_content_and_order(monkeypatch):
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    from ppt_agent.local_planner import LocalPlanner
+    from ppt_agent.media import local_illustration
+    from ppt_agent.planner import ApiPlanner
+    from ppt_agent.schemas import OutlinePageAdvice
+    from ppt_agent.retrieval import rank_passages
+    from ppt_agent.themes import recommend_theme
+
+    def local_tools(calls):
+        theme, evidence = [arguments for _, arguments in calls]
+        return [{"theme": recommend_theme(**theme)}, {"matches": rank_passages(**evidence)}]
+
+    monkeypatch.setattr("ppt_agent.app.call_tools", local_tools)
+    monkeypatch.setattr(ApiPlanner, "ask", lambda self, *args: LocalPlanner().ask(*args))
+    app = Workbench(root)
+    monkeypatch.setattr(app, "_error", lambda exc: pytest.fail(str(exc)))
+    try:
+        app.load_demo()
+        app.set_online_model(ApiPlanner("https://api.deepseek.com", "deepseek-flash", "fake-test-key"))
+        app.plan()
+        _wait(app)
+        editor = app.outline_editor
+        assert editor.window.winfo_exists()
+        assert editor.tabs.tab(editor.tabs.select(), "text") == "总览"
+        assert len(editor.overview.get_children()) == 6
+        artwork = local_illustration(Path("ppt_agent/demo_assets/slide-4.png"))
+        app.set_illustration(1, artwork)
+        monkeypatch.setattr("ppt_agent.outline_editor.workflow.optimize_outline_page",
+                            lambda *args: OutlinePageAdvice(title="模型优化标题", message="新的主旨",
+                                                            points=["第一条"], image_query="国内示例"))
+        reply = iter((False, True))
+        monkeypatch.setattr("ppt_agent.outline_editor.messagebox.askyesno", lambda *args, **kwargs: next(reply))
+        editor._optimize()
+        _wait(app)
+        assert editor._read("title") == app.outline[0].slides[0].title
+        editor._optimize()
+        _wait(app)
+        assert editor._read("title") == "模型优化标题"
+        editor._move(1)
+        editor._write("title", "已修改的大纲标题")
+        editor._write("points", "此处使用修改后的正文。")
+        app.generate()
+        _wait(app)
+        assert app.outline[0].slides[1].title == "已修改的大纲标题"
+        assert app.illustrations == {2: artwork} and app.picture_queries == {2: "国内示例"}
+        assert app.outline[0].slides[0].title != "模型优化标题"
+        deck = inspect_deck(app.draft)
+        assert any(shape.text == "此处使用修改后的正文。" or shape.text.endswith("此处使用修改后的正文。")
+                   for shape in deck.slides[1].shapes)
+    finally:
+        app.close()
+
+
+def test_material_count_prompt_can_keep_or_change_target(monkeypatch):
+    from tkinter import ttk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"无可用 Tk 显示：{exc}")
+    app = Workbench(root)
+    counts = [("a.pptx", 3), ("b.pptx", 5)]
+
+    def press(label):
+        window = next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+        group = window.winfo_children()[0].winfo_children()[-1]
+        next(item for item in group.winfo_children() if isinstance(item, ttk.Button) and item["text"] == label).invoke()
+
+    try:
+        assert tuple(app.mode_picker["values"]) == ("离线回放", "在线模型")
+        app.brief_vars["slide_count"].set("自动")
+        assert app._confirm_page_count(counts, False) == "8"
+        app.brief_vars["slide_count"].set("6")
+        for label, chosen in (("采用材料页数", "8"), ("确认保留目标", "6"), ("取消", None)):
+            root.after(1, press, label)
+            assert app._confirm_page_count(counts, False) == chosen
+        monkeypatch.setattr("ppt_agent.app.simpledialog.askinteger", lambda *args, **kwargs: 7)
+        root.after(1, press, "修改目标页数")
+        assert app._confirm_page_count(counts, False) == "7"
+    finally:
+        app.close()
+
+
 def test_tk_workbench_offline_generate_edit_export_and_undo(monkeypatch, tmp_path):
     font = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
     if not font.is_file():
@@ -183,10 +378,9 @@ def test_page_navigation_without_local_font(monkeypatch):
         app.load_demo()
         app.plan()
         _wait(app)
-        app.set_theme("自动匹配", "节能减排")
         app.generate()
         _wait(app)
-        assert app.after.slides[0].background == (25, 91, 60)
+        assert app.after.slides[0].background == (247, 249, 253)
         assert app.page_label.get() == "1 / 6"
         assert "课程数据整理工具调研" in app.preview_labels[1]["text"]
         for i in range(2, 7):
@@ -346,7 +540,7 @@ def test_modes_scan_template_folder_and_clear_api_configuration(tmp_path, monkey
         assert len(inspect_deck(app.draft).slides) == 6
         app.open_images()
         window = dialog()
-        assert not button(window, "搜索 Commons").master.winfo_manager()
+        assert not button(window, "搜索境内图片").master.winfo_manager()
         window.destroy()
 
         app.model_settings.invoke()
@@ -365,12 +559,13 @@ def test_modes_scan_template_folder_and_clear_api_configuration(tmp_path, monkey
 
         monkeypatch.setattr(ApiPlanner, "ask", outline_only)
         app._set_materials([template])
+        monkeypatch.setattr(app, "_confirm_page_count", lambda counts, native: "6")
         app.plan_button.invoke()
         _wait(app)
         assert not app.generate_button.instate(["disabled"])
         app.open_images()
         window = dialog()
-        assert button(window, "搜索 Commons").master.winfo_manager()
+        assert button(window, "搜索境内图片").master.winfo_manager()
         assert button(window, "按大纲推荐并搜索").winfo_manager()
         window.destroy()
         app.open_templates()
@@ -413,10 +608,10 @@ def test_one_click_example_generates_offline_candidate_with_export_guidance(monk
     try:
         app.example_button.invoke()
         _wait(app)
-        assert app.status.get() == "一键示例已生成"
+        assert app.status.get() == "预制示例已打开"
         assert len(app.after.slides) == 6 and app.images
-        assert "直接导出 PPTX" in app.report.get("1.0", "end")
-        assert app.after.slides[3].shapes[-1].chart_series.values == [12, 9, 6]
+        assert "小庆资源库16" in app.report.get("1.0", "end")
+        assert any(shape.text == "校园项目经历与岗位匹配" for shape in app.after.slides[0].shapes)
     finally:
         app.close()
 
@@ -424,7 +619,9 @@ def test_one_click_example_generates_offline_candidate_with_export_guidance(monk
 def test_workbench_uses_docx_and_replay_in_separate_modes(monkeypatch, tmp_path):
     import json
     from docx import Document
-    from ppt_agent.app import LOCAL, OFFLINE
+    from ppt_agent.app import OFFLINE, ONLINE
+    from ppt_agent.local_planner import LocalPlanner
+    from ppt_agent.planner import ApiPlanner
     from ppt_agent.mcp_tools import ToolError
 
     try:
@@ -449,7 +646,11 @@ def test_workbench_uses_docx_and_replay_in_separate_modes(monkeypatch, tmp_path)
         app.load_demo()
         app.choose_materials()
         _wait(app)
-        assert app.mode.get() == LOCAL and app.brief_vars["topic"].get() == "校园调研"
+        assert app.mode.get() == OFFLINE and app.brief_vars["topic"].get() == "校园调研"
+        app.plan()
+        assert "在线模型" in str(errors.pop())
+        monkeypatch.setattr(ApiPlanner, "ask", lambda self, *args: LocalPlanner().ask(*args))
+        app.set_online_model(ApiPlanner("https://api.deepseek.com", "deepseek-flash", "fake-test-key"))
         app.plan()
         _wait(app)
         app.generate()
@@ -459,7 +660,7 @@ def test_workbench_uses_docx_and_replay_in_separate_modes(monkeypatch, tmp_path)
         old_replay = app.replay_file.get()
         monkeypatch.setattr("ppt_agent.app.filedialog.askopenfilename", lambda **kwargs: str(document))
         app.choose_replay()
-        assert "选择材料" in str(errors.pop()) and app.replay_file.get() == old_replay and app.mode.get() == LOCAL
+        assert "选择材料" in str(errors.pop()) and app.replay_file.get() == old_replay and app.mode.get() == ONLINE
 
         custom = tmp_path / "我的回放.json"
         deck = {"slides": [{"layout": "cover" if i == 0 else "bullets", "title": f"回放 {i}", "body": ["已录制"]}
@@ -614,7 +815,6 @@ def test_external_chart_can_be_selected_highlighted_resized_and_updated(monkeypa
     from PIL import ImageTk
     from tkinter import ttk
     from ppt_agent import workflow
-    from ppt_agent.app import LOCAL
     from ppt_agent.pptx_io import build_deck
     from ppt_agent.schemas import DeckSpec
     from ppt_agent.sources import load_sources
@@ -639,7 +839,6 @@ def test_external_chart_can_be_selected_highlighted_resized_and_updated(monkeypa
         return any(color == blue for _, color in raster.getcolors(raster.width * raster.height))
 
     try:
-        app.mode.set(LOCAL)
         app.open_project()
         _wait(app)
         app.turn_page(3)

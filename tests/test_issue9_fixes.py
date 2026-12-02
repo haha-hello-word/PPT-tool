@@ -145,16 +145,19 @@ def test_template_matches_roles_when_examples_are_out_of_order(tmp_path):
 def test_web_evidence_and_native_notes_in_both_planners(monkeypatch, tmp_path, online):
     requested = []
 
-    def search(host, query, namespace):
-        requested.append((host, query))
-        if namespace == 0:
-            return [{"title": "中央处理器", "extract": "中央处理器负责执行指令。"}]
-        return [{"title": "File:CPU presentation slides.pdf", "snippet": "<b>Slides</b>"}]
+    def search(query, kind):
+        requested.append(query)
+        assert kind == "web"
+        if "演示文稿" not in query:
+            return [{"title": "中央处理器", "content": "中央处理器负责执行指令。",
+                     "url": "https://example.edu.cn/cpu"}]
+        return [{"title": "CPU 对比演示", "snippet": "<b>结构参考</b>",
+                 "url": "https://example.edu.cn/CPU_presentation_slides.pdf"}]
 
-    monkeypatch.setattr(web_research, "_search", search)
+    monkeypatch.setattr(web_research, "search", search)
     research = web_research.research_topic("CPU 参数")
-    assert not research.missing and len(research.examples) == 2
-    assert {host for host, _ in requested} == {"zh.wikipedia.org", "commons.wikimedia.org"}
+    assert not research.missing and len(research.examples) == 1
+    assert len(requested) == 2
     material = tmp_path / "private-notes.md"
     material.write_text("# 两款 CPU 对比\n- 比较核心数\n- 比较散热预算\n- 参考功耗测试", encoding="utf-8")
     sources = load_sources([material]) | research.sources
@@ -164,7 +167,7 @@ def test_web_evidence_and_native_notes_in_both_planners(monkeypatch, tmp_path, o
     class OnlinePlanner:
         def ask(self, step, instructions, context, schema):
             assert "数据" in instructions
-            assert context["presentation_examples"][1]["url"].endswith("slides.pdf")
+            assert context["presentation_examples"][0]["url"].endswith("slides.pdf")
             assert any(item.get("source_url") for item in context["sources"])
             observed.append(step)
             return local.ask(step, instructions, context, schema)
@@ -179,9 +182,9 @@ def test_web_evidence_and_native_notes_in_both_planners(monkeypatch, tmp_path, o
     deck = Presentation(output)
     assert any("中央处理器负责执行指令" in shape.text for slide in deck.slides for shape in slide.shapes if shape.has_text_frame)
     notes = [slide.notes_slide.notes_text_frame.text for slide in deck.slides if slide.has_notes_slide]
-    assert any("zh.wikipedia.org/wiki/" in note for note in notes)
+    assert any("example.edu.cn/cpu" in note for note in notes)
     assert any("CPU_presentation_slides.pdf" in note for note in notes)
-    assert all("private-notes" not in query for _, query in requested)
+    assert all("private-notes" not in query for query in requested)
     if online:
         assert observed == ["outline", "deck"]
 
@@ -190,10 +193,10 @@ def test_network_failure_leaves_local_materials_usable(monkeypatch, tmp_path):
     def unavailable(*args):
         raise TimeoutError("search timeout")
 
-    monkeypatch.setattr(web_research, "_search", unavailable)
+    monkeypatch.setattr(web_research, "search", unavailable)
     research = web_research.research_topic("CPU 参数")
     assert not research.sources and len(research.missing) == 2
-    assert research.examples == (web_research.LAYOUT_REFERENCE,)
+    assert not research.examples
     material = tmp_path / "notes.md"
     material.write_text("# CPU 核心\n负责执行指令。\n# CPU 功耗\n受负载影响。", encoding="utf-8")
     sources = load_sources([material])

@@ -11,9 +11,9 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter
 
-from ppt_agent.schemas import CandidateRevision, CheckReport, Patch, TemplateApplication
+from ppt_agent.schemas import CandidateRevision, CheckReport, Patch, PictureInsertion, TemplateApplication
 
-CandidatePatch = TypeAdapter(Patch | TemplateApplication | CandidateRevision)
+CandidatePatch = TypeAdapter(Patch | TemplateApplication | PictureInsertion | CandidateRevision)
 
 
 @dataclass(frozen=True)
@@ -101,7 +101,8 @@ class VersionStore:
             project = self._project(db)
             return self._version(db, project["active_id"]), bool(project["generated"])
 
-    def stage(self, patch: Patch | TemplateApplication | CandidateRevision, candidate: Path, report: CheckReport,
+    def stage(self, patch: Patch | TemplateApplication | PictureInsertion | CandidateRevision, candidate: Path,
+              report: CheckReport,
               *, replaces: str | None = None) -> str:
         run_id = uuid4().hex
         destination = self.root / "candidates" / f"{run_id}.pptx"

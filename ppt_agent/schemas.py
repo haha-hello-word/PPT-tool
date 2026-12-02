@@ -78,7 +78,7 @@ class DeckSpec(Contract):
 class ShapeSnapshot(Contract):
     shape_id: int
     name: str
-    kind: Literal["text", "chart", "picture", "other"]
+    kind: Literal["text", "chart", "picture", "media", "other"]
     bounds_emu: tuple[int, int, int, int]
     text: str | None = None
     font_name: str | None = None
@@ -209,10 +209,17 @@ class TemplateApplication(Contract):
     template_name: Text
 
 
+class PictureInsertion(Contract):
+    base_version_id: Text
+    base_sha256: SHA256
+    target: ObjectRef
+    picture_name: Text
+
+
 class CandidateRevision(Contract):
     base_version_id: Text
     base_sha256: SHA256
-    original: Patch | TemplateApplication
+    original: Patch | TemplateApplication | PictureInsertion
     movements: list[MoveResize] = Field(min_length=1)
 
 
@@ -246,6 +253,13 @@ class OutlineItem(Contract):
 class Outline(Contract):
     slides: list[OutlineItem] = Field(min_length=4, max_length=10)
     missing: list[Text] = Field(default_factory=list)
+
+
+class OutlinePageAdvice(Contract):
+    title: Text
+    message: Text
+    points: list[Text] = Field(max_length=6)
+    image_query: str = Field(default="", max_length=120)
 
 
 class PatchProposal(Contract):

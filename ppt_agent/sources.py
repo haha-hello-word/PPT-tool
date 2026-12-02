@@ -31,6 +31,19 @@ SOURCE_FILETYPES = (
 )
 
 
+def pptx_page_counts(paths):
+    from pptx import Presentation
+
+    counts = []
+    for path in paths:
+        if path.suffix.lower() == ".pptx":
+            try:
+                counts.append((path.name, len(Presentation(path).slides)))
+            except Exception as exc:
+                raise ValueError(f"无法统计「{path.name}」的幻灯片页数。") from exc
+    return counts
+
+
 def _presentation_lines(shapes):
     from pptx.enum.shapes import MSO_SHAPE_TYPE
 

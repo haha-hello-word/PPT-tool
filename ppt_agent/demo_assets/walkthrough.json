@@ -1,0 +1,512 @@
+{
+  "files": 85,
+  "errors": 0,
+  "entries": 84,
+  "categories": {
+    "中国风与传统文化": 2,
+    "乡村振兴": 5,
+    "儿童节主题": 5,
+    "医学治疗": 5,
+    "卡通动漫": 5,
+    "国风主题": 5,
+    "大学生竞选": 5,
+    "大学生职业规划": 2,
+    "工作总结": 5,
+    "教师说课": 5,
+    "新闻播报": 5,
+    "校园班干部竞选": 2,
+    "毕业答辩": 5,
+    "求职与岗位竞聘": 1,
+    "治愈系插画": 2,
+    "消防安全": 5,
+    "环保主题": 5,
+    "社团招新": 5,
+    "科技风格": 5,
+    "自我介绍": 5
+  },
+  "templates": [
+    {
+      "name": "蓝粉色插画风 · 大学生职业规划",
+      "category": "大学生职业规划",
+      "pages": 15
+    },
+    {
+      "name": "紫色简约风 · 大学生职业规划",
+      "category": "大学生职业规划",
+      "pages": 16
+    },
+    {
+      "name": "熊二竞选学习委员",
+      "category": "校园班干部竞选",
+      "pages": 15
+    },
+    {
+      "name": "熊二竞选班长",
+      "category": "校园班干部竞选",
+      "pages": 17
+    },
+    {
+      "name": "1",
+      "category": "儿童节主题",
+      "pages": 27
+    },
+    {
+      "name": "1814医院医疗医药代表蓝色大气动态PPT",
+      "category": "医学治疗",
+      "pages": 24
+    },
+    {
+      "name": "2",
+      "category": "儿童节主题",
+      "pages": 26
+    },
+    {
+      "name": "27894手术室医药科技 医疗医药 医学专业PPT",
+      "category": "医学治疗",
+      "pages": 22
+    },
+    {
+      "name": "3",
+      "category": "儿童节主题",
+      "pages": 27
+    },
+    {
+      "name": "34734医学 医疗 医药用品 工作总PPT模板",
+      "category": "医学治疗",
+      "pages": 22
+    },
+    {
+      "name": "37503生物制药 医药医疗生物基因DNA PPT",
+      "category": "医学治疗",
+      "pages": 22
+    },
+    {
+      "name": "4",
+      "category": "儿童节主题",
+      "pages": 27
+    },
+    {
+      "name": "5",
+      "category": "儿童节主题",
+      "pages": 25
+    },
+    {
+      "name": "52910化学实验 医药医疗 医学实验PPT模板",
+      "category": "医学治疗",
+      "pages": 26
+    },
+    {
+      "name": "朱红 · 中国风水墨",
+      "category": "中国风与传统文化",
+      "pages": 24
+    },
+    {
+      "name": "深棕 · 古风古韵",
+      "category": "中国风与传统文化",
+      "pages": 22
+    },
+    {
+      "name": "卡通动漫风 (1)",
+      "category": "卡通动漫",
+      "pages": 19
+    },
+    {
+      "name": "卡通动漫风 (2)",
+      "category": "卡通动漫",
+      "pages": 16
+    },
+    {
+      "name": "卡通动漫风 (3)",
+      "category": "卡通动漫",
+      "pages": 23
+    },
+    {
+      "name": "卡通动漫风 (4)",
+      "category": "卡通动漫",
+      "pages": 19
+    },
+    {
+      "name": "卡通动漫风 (5)",
+      "category": "卡通动漫",
+      "pages": 23
+    },
+    {
+      "name": "古风山水",
+      "category": "国风主题",
+      "pages": 24
+    },
+    {
+      "name": "大唐之美",
+      "category": "国风主题",
+      "pages": 23
+    },
+    {
+      "name": "岗位竞聘与述职",
+      "category": "自我介绍",
+      "pages": 32
+    },
+    {
+      "name": "小庆资源库02",
+      "category": "自我介绍",
+      "pages": 25
+    },
+    {
+      "name": "小庆资源库03",
+      "category": "自我介绍",
+      "pages": 27
+    },
+    {
+      "name": "小庆资源库04",
+      "category": "自我介绍",
+      "pages": 34
+    },
+    {
+      "name": "小庆资源库05",
+      "category": "自我介绍",
+      "pages": 24
+    },
+    {
+      "name": "自我介绍与岗位胜任力",
+      "category": "求职与岗位竞聘",
+      "pages": 28
+    },
+    {
+      "name": "山城千里",
+      "category": "国风主题",
+      "pages": 23
+    },
+    {
+      "name": "工作汇报总结PPT（01）",
+      "category": "工作总结",
+      "pages": 51
+    },
+    {
+      "name": "工作汇报总结PPT（02）",
+      "category": "工作总结",
+      "pages": 28
+    },
+    {
+      "name": "工作汇报总结PPT（03）",
+      "category": "工作总结",
+      "pages": 25
+    },
+    {
+      "name": "工作汇报总结PPT（04）",
+      "category": "工作总结",
+      "pages": 27
+    },
+    {
+      "name": "工作汇报总结PPT（05）",
+      "category": "工作总结",
+      "pages": 43
+    },
+    {
+      "name": "教师说课PPT模板-1",
+      "category": "教师说课",
+      "pages": 19
+    },
+    {
+      "name": "教师说课PPT模板-2",
+      "category": "教师说课",
+      "pages": 20
+    },
+    {
+      "name": "教师说课PPT模板-3",
+      "category": "教师说课",
+      "pages": 19
+    },
+    {
+      "name": "教师说课PPT模板-4",
+      "category": "教师说课",
+      "pages": 28
+    },
+    {
+      "name": "教师说课PPT模板-5",
+      "category": "教师说课",
+      "pages": 18
+    },
+    {
+      "name": "桂花橙色",
+      "category": "国风主题",
+      "pages": 22
+    },
+    {
+      "name": "毕业答辩 (1)",
+      "category": "毕业答辩",
+      "pages": 33
+    },
+    {
+      "name": "毕业答辩 (2)",
+      "category": "毕业答辩",
+      "pages": 31
+    },
+    {
+      "name": "毕业答辩 (3)",
+      "category": "毕业答辩",
+      "pages": 39
+    },
+    {
+      "name": "毕业答辩 (4)",
+      "category": "毕业答辩",
+      "pages": 21
+    },
+    {
+      "name": "毕业答辩 (5)",
+      "category": "毕业答辩",
+      "pages": 33
+    },
+    {
+      "name": "千与千寻主题",
+      "category": "治愈系插画",
+      "pages": 13
+    },
+    {
+      "name": "晚安动物插画",
+      "category": "治愈系插画",
+      "pages": 18
+    },
+    {
+      "name": "渡缘",
+      "category": "国风主题",
+      "pages": 24
+    },
+    {
+      "name": "知汐PPT (1)",
+      "category": "社团招新",
+      "pages": 17
+    },
+    {
+      "name": "知汐PPT (2)",
+      "category": "社团招新",
+      "pages": 17
+    },
+    {
+      "name": "知汐PPT (3)",
+      "category": "社团招新",
+      "pages": 20
+    },
+    {
+      "name": "知汐PPT (4)",
+      "category": "社团招新",
+      "pages": 31
+    },
+    {
+      "name": "知汐PPT (5)",
+      "category": "社团招新",
+      "pages": 16
+    },
+    {
+      "name": "第一PPT模板 (1)",
+      "category": "新闻播报",
+      "pages": 25
+    },
+    {
+      "name": "第一PPT模板 (1)",
+      "category": "环保主题",
+      "pages": 22
+    },
+    {
+      "name": "第一PPT模板 (1)",
+      "category": "消防安全",
+      "pages": 53
+    },
+    {
+      "name": "第一PPT模板 (1)",
+      "category": "乡村振兴",
+      "pages": 130
+    },
+    {
+      "name": "第一PPT模板 (10)",
+      "category": "乡村振兴",
+      "pages": 17
+    },
+    {
+      "name": "第一PPT模板 (10)",
+      "category": "环保主题",
+      "pages": 25
+    },
+    {
+      "name": "第一PPT模板 (11)",
+      "category": "环保主题",
+      "pages": 25
+    },
+    {
+      "name": "第一PPT模板 (2)",
+      "category": "消防安全",
+      "pages": 50
+    },
+    {
+      "name": "第一PPT模板 (2)",
+      "category": "环保主题",
+      "pages": 24
+    },
+    {
+      "name": "第一PPT模板 (2)",
+      "category": "乡村振兴",
+      "pages": 21
+    },
+    {
+      "name": "第一PPT模板 (2)",
+      "category": "新闻播报",
+      "pages": 25
+    },
+    {
+      "name": "第一PPT模板 (3)",
+      "category": "乡村振兴",
+      "pages": 88
+    },
+    {
+      "name": "第一PPT模板 (3)",
+      "category": "新闻播报",
+      "pages": 25
+    },
+    {
+      "name": "第一PPT模板 (3)",
+      "category": "消防安全",
+      "pages": 55
+    },
+    {
+      "name": "第一PPT模板 (3)",
+      "category": "环保主题",
+      "pages": 21
+    },
+    {
+      "name": "第一PPT模板 (4)",
+      "category": "新闻播报",
+      "pages": 21
+    },
+    {
+      "name": "第一PPT模板 (4)",
+      "category": "乡村振兴",
+      "pages": 16
+    },
+    {
+      "name": "第一PPT模板 (4)",
+      "category": "消防安全",
+      "pages": 23
+    },
+    {
+      "name": "第一PPT模板 (5)",
+      "category": "消防安全",
+      "pages": 22
+    },
+    {
+      "name": "第一PPT模板 (5)",
+      "category": "新闻播报",
+      "pages": 25
+    },
+    {
+      "name": "第一PPT素材 (1)",
+      "category": "科技风格",
+      "pages": 17
+    },
+    {
+      "name": "第一PPT素材 (2)",
+      "category": "科技风格",
+      "pages": 24
+    },
+    {
+      "name": "第一PPT素材 (3)",
+      "category": "科技风格",
+      "pages": 17
+    },
+    {
+      "name": "第一PPT素材 (4)",
+      "category": "科技风格",
+      "pages": 16
+    },
+    {
+      "name": "第一PPT素材 (5)",
+      "category": "科技风格",
+      "pages": 24
+    },
+    {
+      "name": "精品PPT (1)",
+      "category": "大学生竞选",
+      "pages": 20
+    },
+    {
+      "name": "精品PPT (2)",
+      "category": "大学生竞选",
+      "pages": 24
+    },
+    {
+      "name": "精品PPT (3)",
+      "category": "大学生竞选",
+      "pages": 20
+    },
+    {
+      "name": "精品PPT (4)",
+      "category": "大学生竞选",
+      "pages": 23
+    },
+    {
+      "name": "精品PPT (5)",
+      "category": "大学生竞选",
+      "pages": 23
+    }
+  ],
+  "template": "第一PPT素材 (3)",
+  "template_pages": 17,
+  "materials": {
+    "notes.md": "# 小组调研\n我们询问了同学最常用的课程数据整理工具。\n每人选择一种工具，统计人数见问卷数据。\n下一轮收集时继续沿用相同的问题和口径。\n",
+    "survey_v1.csv": "工具,人数\nPython,12\nExcel,9\n手工记录,6\n",
+    "survey_v2.csv": "工具,人数\nPython,14\nExcel,9\n手工记录,7\n"
+  },
+  "background_reference": {
+    "title": "国家统计局",
+    "url": "https://www.stats.gov.cn/",
+    "excerpt": "用于演示境内资料来源入口。展示问卷结果时，应说明统计口径和调查范围。"
+  },
+  "structure_reference": {
+    "title": "WPS 演示",
+    "url": "https://www.wps.cn/",
+    "guidance": "封面突出主题，对比内容可用双栏，另留一页回顾关键结论。"
+  },
+  "outline": {
+    "slides": [
+      {
+        "title": "课程数据整理工具调研",
+        "message": "Python 课程小组汇报",
+        "points": []
+      },
+      {
+        "title": "调研关注日常使用习惯",
+        "message": "我们询问了同学最常用的课程数据整理工具。",
+        "points": []
+      },
+      {
+        "title": "问卷设计与统计口径",
+        "message": "记录同学选择的工具",
+        "points": []
+      },
+      {
+        "title": "课程问卷中 Python 选择人数最多",
+        "message": "数据来源：课程问卷样例",
+        "points": []
+      },
+      {
+        "title": "下一轮继续沿用统计口径",
+        "message": "保持问题一致",
+        "points": []
+      },
+      {
+        "title": "讨论",
+        "message": "你平时用什么工具整理课程数据？",
+        "points": []
+      }
+    ],
+    "missing": []
+  },
+  "before_title": "Python 是选择人数最多的工具",
+  "chart_before": {
+    "Python": 12.0,
+    "Excel": 9.0,
+    "手工记录": 6.0
+  },
+  "chart_after": {
+    "Python": 14.0,
+    "Excel": 9.0,
+    "手工记录": 7.0
+  }
+}

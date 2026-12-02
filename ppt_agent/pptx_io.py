@@ -15,7 +15,7 @@ from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.dml import MSO_COLOR_TYPE, MSO_FILL
-from pptx.enum.shapes import PP_PLACEHOLDER
+from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
 from pptx.oxml.ns import qn
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Pt
@@ -141,9 +141,11 @@ def _add_illustration(
         label = _add_text(slide, credit, font_name)
         label.text_frame.paragraphs[0].runs[0].hyperlink.address = artwork.source_url
     if artwork.source_url:
-        slide.notes_slide.notes_text_frame.text = "\n".join(
-            (artwork.label, artwork.credit, artwork.source_url, artwork.license_url)
-        )
+        frame = slide.notes_slide.notes_text_frame
+        if frame is not None:
+            frame.text = "\n\n".join(filter(None, (
+                frame.text, "\n".join((artwork.label, artwork.credit, artwork.source_url, artwork.license_url)),
+            )))
 
 
 def build_deck(
@@ -358,6 +360,8 @@ def _inspect_shape(shape) -> ShapeSnapshot:
     elif is_embedded_picture(shape):
         result.kind = "picture"
         result.image_sha256 = sha256(shape.image.blob).hexdigest()
+    elif shape.shape_type == MSO_SHAPE_TYPE.MEDIA:
+        result.kind = "media"
     elif shape.has_text_frame:
         result.kind = "text"
         result.text = shape.text_frame.text

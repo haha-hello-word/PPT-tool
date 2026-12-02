@@ -120,24 +120,21 @@ def test_deepseek_preset_sends_json_with_thinking_disabled(monkeypatch):
 
 
 def test_image_search_filters_license_and_keeps_source(monkeypatch):
-    meta = {"Artist": {"value": "<a>某作者</a>"}, "LicenseShortName": {"value": "CC BY 4.0"},
-            "LicenseUrl": {"value": "https://creativecommons.org/licenses/by/4.0/"}}
     info = {
-        "thumburl": "https://thumb.wikimedia.org/image.jpg",
-        "descriptionurl": "https://commons.wikimedia.org/wiki/File:Image.jpg",
-        "mime": "image/jpeg", "extmetadata": meta,
+        "image_url": "https://media.example.edu.cn/image.jpg",
+        "source_url": "https://example.edu.cn/image",
+        "creator": "<a>某作者</a>", "license": "CC BY 4.0",
+        "license_url": "https://example.edu.cn/license",
     }
-    pages = [
-        {"title": "File:Sample", "index": 1, "imageinfo": [info]},
-        {"title": "File:Foreign", "index": 2, "imageinfo": [{**info, "thumburl": "https://example.org/a.jpg"}]},
-        {"title": "File:Unknown", "index": 3, "imageinfo": [{**info, "extmetadata": {}}]},
+    results = [
+        {**info, "title": "Sample"},
+        {**info, "title": "Foreign", "image_url": "https://example.org/a.jpg"},
+        {**info, "title": "Unknown", "license": ""},
     ]
-    monkeypatch.setattr("ppt_agent.media.urlopen", lambda *_args, **_kwargs: BytesIO(
-        json.dumps({"query": {"pages": pages}}, ensure_ascii=False).encode()
-    ))
+    monkeypatch.setattr("ppt_agent.media.search", lambda *_: results)
     result, = search_images("wind turbine")
     assert result.title == "Sample" and "某作者" in result.credit
-    assert str(result.source_url).endswith("File:Image.jpg")
+    assert str(result.source_url).endswith("/image")
 
 
 def test_stdio_mcp_theme_and_evidence_tools():

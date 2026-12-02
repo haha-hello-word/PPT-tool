@@ -8,6 +8,7 @@ import re
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.oxml.ns import qn
 from pptx.oxml.xmlchemy import OxmlElement
+from pptx.shapes.picture import Picture
 
 ART_PREFIX = "模板装饰 · "
 GRAPHICS = {qn(f"p:{name}") for name in ("sp", "pic", "grpSp", "cxnSp")}
@@ -23,7 +24,7 @@ def _has_area(shape):
 
 
 def is_embedded_picture(shape):
-    return shape.element.tag == qn("p:pic") and any(
+    return isinstance(shape, Picture) and shape.element.tag == qn("p:pic") and any(
         blip.get(qn("r:embed")) for blip in shape.element.iter(qn("a:blip"))
     )
 
@@ -198,6 +199,9 @@ def append_artwork(reference, target, selected_slots=(), *, protected=(), canvas
         if shape.shape_id in selected_slots:
             continue
         bounds = tuple(round(value * factor) for value, factor in zip(_bounds(shape), scale * 2)) if _has_area(shape) else None
+        if behind and protected and bounds and canvas and bounds[2] * bounds[3] >= .65 * canvas[0] * canvas[1]:
+            # Large graphics act as backgrounds and can conceal the source deck's text contrast.
+            continue
         if bounds and canvas and overlaps_content(bounds, protected, canvas):
             continue
         copied = deepcopy(shape.element)

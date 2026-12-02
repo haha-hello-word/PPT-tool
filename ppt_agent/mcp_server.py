@@ -23,7 +23,7 @@ def find_ppt_evidence(query: str, materials: list[dict], limit: int = 12) -> dic
 
 @server.tool()
 def search_slide_images(query: str, limit: int = 6) -> dict:
-    """Search Wikimedia Commons for reusable bitmap illustrations with source and license."""
+    """Search approved domestic sources for bitmap illustrations with reuse terms."""
     return {"images": [item.model_dump(mode="json") for item in search_images(query, limit)]}
 
 
