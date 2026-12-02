@@ -58,4 +58,4 @@ def test_replay_rejects_missing_or_invalid_response():
 
 def test_brief_rejects_out_of_scope_page_count():
     with pytest.raises(ValidationError):
-        Brief(topic="测试", audience="同学", minutes=5, slide_count=21)
+        Brief(topic="测试", audience="同学", minutes=5, slide_count=11)

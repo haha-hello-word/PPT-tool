@@ -324,10 +324,23 @@ def test_modes_scan_template_folder_and_clear_api_configuration(tmp_path, monkey
         button(window, "选择模板工作区…").invoke()
         _wait(app)
         matches = next(child for child in descend(window) if isinstance(child, tk.Listbox))
+        from ppt_agent.dialogs import TemplateDialog, UNCATEGORIZED
+        category = next(child for child in descend(window) if isinstance(child, ttk.Combobox))
+        assert category.get() == TemplateDialog.PICK_CATEGORY and not matches.size()
+        category.current(list(category["values"]).index(UNCATEGORIZED))
+        category.event_generate("<<ComboboxSelected>>")
+        _wait(app)
         assert "第一PPT模板 (1)" in matches.get(0)
         matches.selection_set(0)
         button(window, "采用所选模板").invoke()
         assert app.selected_template[0] == folder
+        assert app.outline is None and app.generate_button.instate(["disabled"])
+
+        # Adopting a native template starts a new DeepSeek plan. The built-in
+        # flow still lets users run the original offline demo.
+        app.set_template(None, None)
+        app.plan_button.invoke()
+        _wait(app)
         app.generate_button.invoke()
         _wait(app)
         assert len(inspect_deck(app.draft).slides) == 6
@@ -437,19 +450,12 @@ def test_workbench_uses_docx_and_replay_in_separate_modes(monkeypatch, tmp_path)
         app.choose_materials()
         _wait(app)
         assert app.mode.get() == LOCAL and app.brief_vars["topic"].get() == "校园调研"
-        from ppt_agent.templates import TemplateLibrary
-        from test_v1 import template_bytes
-
-        library = TemplateLibrary(tmp_path / "template-library")
-        template = tmp_path / "校园课件.pptx"
-        template.write_bytes(template_bytes())
-        app.set_template(library.root, library.import_file(template))
         app.plan()
         _wait(app)
         app.generate()
         _wait(app)
         assert not errors and len(app.after.slides) == 6
-        assert any("27 项调查" in (shape.text or "") for shape in app.after.slides[1].shapes)
+        assert "27 项调查" in app.after.slides[1].shapes[1].text
         old_replay = app.replay_file.get()
         monkeypatch.setattr("ppt_agent.app.filedialog.askopenfilename", lambda **kwargs: str(document))
         app.choose_replay()
@@ -466,7 +472,6 @@ def test_workbench_uses_docx_and_replay_in_separate_modes(monkeypatch, tmp_path)
         app.choose_materials()
         _wait(app)
         assert app.mode.get() == OFFLINE and app.replay_file.get() == str(custom)
-        app.set_template(None, None)
         app.plan()
         _wait(app)
         app.generate()

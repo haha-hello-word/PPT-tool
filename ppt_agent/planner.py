@@ -19,6 +19,20 @@ DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_MODEL = "deepseek-flash"
 
 
+def _configured_value(name: str, *, user_environment: bool) -> str:
+    value = os.getenv(name, "").strip()
+    if value or not user_environment or os.name != "nt":
+        return value
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            value, _ = winreg.QueryValueEx(key, name)
+    except OSError:
+        return ""
+    return value.strip() if isinstance(value, str) else ""
+
+
 class PlanningError(ValueError):
     pass
 
@@ -123,14 +137,16 @@ class ApiPlanner:
         return _mentions_key(value, self.api_key.get_secret_value())
 
     @classmethod
-    def from_environment(cls) -> "ApiPlanner":
-        provider = os.getenv("PPT_AGENT_PROVIDER", "compatible")
-        base, model, key = (os.getenv("PPT_AGENT_" + name, "").strip()
+    def from_environment(cls, *, user_environment: bool = False) -> "ApiPlanner":
+        deepseek_key = _configured_value("DEEPSEEK_API_KEY", user_environment=user_environment)
+        provider = (_configured_value("PPT_AGENT_PROVIDER", user_environment=user_environment)
+                    or ("deepseek" if deepseek_key else "compatible"))
+        base, model, key = (_configured_value("PPT_AGENT_" + name, user_environment=user_environment)
                             for name in ("BASE_URL", "MODEL", "API_KEY"))
         if provider.casefold() == "deepseek":
             base = base or DEEPSEEK_BASE_URL
             model = model or DEEPSEEK_MODEL
-            key = key or os.getenv("DEEPSEEK_API_KEY", "")
+            key = key or deepseek_key
         return cls.configure(base, model, key)
 
     @classmethod
@@ -161,6 +177,20 @@ class ApiPlanner:
             "只记录看到的内容，无法辨认的数字不要猜测，每图不超过 120 字。",
             content, ImageObservations,
         )
+
+    def ask_with_images[T: BaseModel](self, step: str, instructions: str, context: dict,
+                                     pictures: dict[str, bytes], schema: type[T]) -> T:
+        if not 1 <= len(pictures) <= 6:
+            raise PlanningError("每次视觉请求需要 1 至 6 张页面图")
+        content = [{"type": "text", "text": json.dumps(context, ensure_ascii=False)}]
+        for label, png in pictures.items():
+            content.extend((
+                {"type": "text", "text": label},
+                {"type": "image_url", "image_url": {
+                    "url": "data:image/png;base64," + b64encode(png).decode("ascii"), "detail": "high",
+                }},
+            ))
+        return self._request(step, instructions, content, schema)
 
     def _request[T: BaseModel](self, step: str, instructions: str, content: str | list[dict], schema: type[T]) -> T:
         if self.contains_key((step, instructions, content, schema.model_json_schema())):
@@ -210,5 +240,17 @@ class ApiPlanner:
             raise PlanningError("模型响应包含当前 API 密钥，已丢弃该响应。")
         try:
             return schema.model_validate(parsed)
-        except ValidationError:
-            raise PlanningError(f"步骤 {step} 的模型输出不符合 {schema.__name__} 结构") from None
+        except ValidationError as exc:
+            fields = []
+            for item in exc.errors(include_input=False, include_context=False, include_url=False)[:8]:
+                # Only report known schema field names and array indexes. A
+                # provider can otherwise put arbitrary strings in extra keys.
+                known = schema.model_json_schema()
+                declared = set(known.get("properties", {}))
+                for definition in known.get("$defs", {}).values():
+                    declared.update(definition.get("properties", {}))
+                location = ".".join(str(part) if isinstance(part, int) or part in declared else "?"
+                                    for part in item["loc"])
+                fields.append(f"{location or 'root'} ({item['type']})")
+            raise PlanningError(f"步骤 {step} 的模型输出不符合 {schema.__name__} 结构："
+                                + "，".join(fields)) from None

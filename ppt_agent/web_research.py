@@ -9,7 +9,6 @@ import re
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
-from ppt_agent.china_search import search_china
 from ppt_agent.sources import Source
 
 
@@ -45,7 +44,7 @@ def _search(host, query, namespace):
     else:
         params.update(list="search", srsearch=query, srnamespace=namespace, srprop="snippet", srlimit=6)
     request = Request(f"https://{host}/w/api.php?{urlencode(params)}",
-                      headers={"User-Agent": "Course-PPT-Agent/0.10 (desktop education project)",
+                      headers={"User-Agent": "Course-PPT-Agent/3.0 (desktop education project)",
                                "Accept": "application/json"})
     with urlopen(request, timeout=7) as response:
         raw = response.read(262_145)
@@ -58,32 +57,15 @@ def _search(host, query, namespace):
     return sorted(result.get("pages", []), key=lambda hit: hit.get("index", 0)) if namespace == 0 else result.get("search", [])
 
 
-def research_topic(topic, *, include_china=True):
+def research_topic(topic):
     query = " ".join(topic.split())[:100]
     if not query:
         raise ValueError("搜索主题为空")
     sources, examples, missing = {}, [LAYOUT_REFERENCE], []
-    if include_china:
-        domestic = search_china(query)
-        seen, tables = 0, 0
-        for item in domestic:
-            if item.text and seen < 4:
-                seen += 1
-                key = f"中文资料-{seen}"
-                text = f"{item.title}\n{item.text}"
-                sources[key] = Source(Path(f"{key}.txt"), sha256(text.encode()).hexdigest(), text,
-                                      source_url=item.url, source_title=item.title, source_publisher=item.publisher)
-            if item.table and tables < 2:
-                tables += 1
-                key = f"中文数据-{tables}"
-                sources[key] = Source(Path(f"{key}.csv"), sha256(item.table.encode()).hexdigest(), item.table,
-                                      source_url=item.url, source_title=item.title, source_publisher=item.publisher)
-        if not domestic:
-            missing.append("中文公开栏目未找到相关结果，继续检索补充来源")
     language = "zh" if re.search(r"[\u3400-\u9fff]", query) else "en"
     host = f"{language}.wikipedia.org"
     try:
-        for hit in (_search(host, query, 0)[:4] if len(sources) < 2 else []):
+        for hit in _search(host, query, 0)[:4]:
             title = _plain(hit["title"])[:100]
             excerpt = _plain(hit.get("extract", ""))[:380]
             if not title or not excerpt:
@@ -92,7 +74,7 @@ def research_topic(topic, *, include_china=True):
             text = f"{title}\n{excerpt}"
             key = f"联网资料-{len(sources) + 1}"
             sources[key] = Source(Path(f"{key}.txt"), sha256(text.encode()).hexdigest(), text,
-                                  source_url=f"https://{host}/wiki/{page}", source_title=title, source_publisher="Wikipedia")
+                                  source_url=f"https://{host}/wiki/{page}")
     except (OSError, ValueError, KeyError, TypeError):
         missing.append("网络资料搜索失败")
     if not sources and not missing:

@@ -41,3 +41,8 @@ Thumbs.db
 # Project
 *.pptx
 output/
+# 分享包自带的模板库与示例演示需要纳入仓库
+!PPT模板库/
+!PPT模板库/*.pptx
+!新生适应指南PPT/
+!新生适应指南PPT/*.pptx

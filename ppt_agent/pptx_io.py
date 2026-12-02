@@ -20,17 +20,15 @@ from pptx.oxml.ns import qn
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Pt
 
-from PIL import Image
+from PIL import Image, ImageStat
 
 from ppt_agent import layouts
 from ppt_agent.media import Illustration
 from ppt_agent.template_design import (
-    ART_PREFIX, apply_visuals, copy_image_links, fit_beside_artwork, is_closing_title, is_embedded_picture, is_media,
-    card_regions, match_slots, overlaps_content, reuse_text_shape, sample_run, special_title_role, template_page_map,
-    unused_card_panels,
+    ART_PREFIX, apply_visuals, copy_image_links, is_closing_title, is_embedded_picture, match_slots, reference_slide,
+    reuse_text_shape, sample_run,
 )
-from ppt_agent.template_preview import background_design, inherited_art_sources, run_color, shape_art, theme_palette
-from ppt_agent.template_profile import authored_background, color_contrast, rgb_background
+from ppt_agent.template_preview import background_design, shape_art, theme_palette
 from ppt_agent.themes import THEMES
 from ppt_agent.templates import BODY_TYPES, clear_example_slides, open_template, select_layout
 from ppt_agent.text_sizes import text_run_sizes
@@ -49,7 +47,7 @@ def set_run_family(run, family: str) -> None:
 
 
 def _add_text(slide, item: layouts.TextBox, font_name: str | None, *, placeholder=None, standard_spacing=False,
-              sample=None, size_override=False, template_background=None, palette=None):
+              sample=None, size_override=False):
     shape = placeholder if placeholder is not None else slide.shapes.add_textbox(*item.position)
     if placeholder is not None:
         slide.shapes._spTree.remove(shape.element)
@@ -84,15 +82,9 @@ def _add_text(slide, item: layouts.TextBox, font_name: str | None, *, placeholde
             set_run_family(run._r, font_name)
         if run.font.size is None or size_override:
             run.font.size = Pt(item.font_size)
-        elif template_background is not None:
-            run.font.size = Pt(max(14, min(item.font_size, run.font.size.pt)))
         if placeholder is None:
             run.font.bold = item.bold
             run.font.color.rgb = RGBColor(*item.color)
-        elif template_background is not None:
-            preferred = run_color(run._r.rPr, palette)
-            if preferred is None or color_contrast(preferred, template_background) < (3.4 if item.bold else 4.5):
-                run.font.color.rgb = RGBColor(*item.color)
     return shape
 
 
@@ -129,57 +121,36 @@ def _add_chart(slide, series: ChartSeries, theme, has_picture: bool, font_name: 
 
 def _add_illustration(
     slide, spec, theme, artwork: Illustration, font_name: str | None, *, scale_bounds=lambda x: x, ink=None,
-    native_frame=None,
 ) -> None:
-    x, y, width, height = native_frame or scale_bounds(layouts.artwork_box(spec, theme))
+    x, y, width, height = scale_bounds(layouts.artwork_box(spec, theme))
     picture = BytesIO(artwork.png)
     with Image.open(picture) as raster:
-        image_ratio = raster.width / raster.height
         scale = min(width / raster.width, height / raster.height)
         actual_width, actual_height = round(raster.width * scale), round(raster.height * scale)
     picture.seek(0)
-    if native_frame:
-        shape = slide.shapes.add_picture(picture, x, y, width, height)
-        ratio = width / height
-        if image_ratio > ratio:
-            shape.crop_left = shape.crop_right = (1 - ratio / image_ratio) / 2
-        else:
-            shape.crop_top = shape.crop_bottom = (1 - image_ratio / ratio) / 2
-    else:
-        shape = slide.shapes.add_picture(
-            picture, x + (width - actual_width) // 2, y + (height - actual_height) // 2,
-            width=actual_width, height=actual_height,
-        )
+    shape = slide.shapes.add_picture(
+        picture, x + (width - actual_width) // 2, y + (height - actual_height) // 2,
+        width=actual_width, height=actual_height,
+    )
     shape.name = "illustration"
     if artwork.credit:
-        link = "查看许可" if artwork.license_url else "查看来源"
         credit = layouts.TextBox(
-            "image_credit", artwork.credit + " · " + link, _artwork_credit(spec, theme, scale_bounds, native_frame), 9,
+            "image_credit", artwork.credit + " · 查看许可", scale_bounds(layouts.credit_box(spec, theme)), 9,
             ink or (layouts.COVER_MUTED if layouts.dark_cover(spec, theme) else theme.ink),
         )
         label = _add_text(slide, credit, font_name)
         label.text_frame.paragraphs[0].runs[0].hyperlink.address = artwork.source_url
     if artwork.source_url:
-        notes = slide.notes_slide.notes_text_frame
-        if notes is not None:
-            notes.text = "\n".join(filter(None, (notes.text, artwork.label, artwork.credit,
-                                                  artwork.source_url, artwork.license_url)))
-
-
-def _artwork_credit(spec, theme, scale_bounds, native_frame):
-    if not native_frame:
-        return scale_bounds(layouts.credit_box(spec, theme))
-    x, y, w, h = native_frame
-    _, gap, _, height = scale_bounds(layouts.box(0, .08, 0, .43))
-    return x, y + h + gap, w, height
+        slide.notes_slide.notes_text_frame.text = "\n".join(
+            (artwork.label, artwork.credit, artwork.source_url, artwork.license_url)
+        )
 
 
 def build_deck(
     spec: DeckSpec, sources: SourceIndex, output: Path, *,
     images: dict[int, Illustration] | None = None, font_name: str | None = layouts.FONT_NAME,
     template: bytes | None = None, standard_pages: set[int] | None = None,
-    font_sizes: dict[tuple[int, str], int] | None = None, presentation_examples=(), style_accent=None, template_pages=None,
-    outline_roles=None,
+    font_sizes: dict[tuple[int, str], int] | None = None, presentation_examples=(),
 ) -> Path:
     if output.suffix.lower() != ".pptx":
         raise ValueError("输出文件必须使用 .pptx 扩展名")
@@ -191,7 +162,6 @@ def build_deck(
     else:
         deck = open_template(template)
     examples = list(deck.slides) if template is not None else []
-    sample_roles = template_pages if template_pages is not None else template_page_map(examples, deck)
 
     def scale_bounds(bounds):
         return tuple(
@@ -202,28 +172,18 @@ def build_deck(
     images = images or {}
     font_sizes = font_sizes or {}
     standard_pages = standard_pages or set()
-    outline_roles = outline_roles or {}
     for page, slide_spec in enumerate(spec.slides, 1):
         artwork = images.get(page)
         source_urls = []
-        extracts = []
         for reference in slide_spec.evidence:
-            excerpt = resolve_evidence(sources, reference)
+            resolve_evidence(sources, reference)
             if url := sources[reference.material_id].source_url:
                 source_urls.append(url)
-            elif template is not None and len(extracts) < 4:
-                extracts.append(f"{sources[reference.material_id].path.name} · 第 {reference.first_line}–{reference.last_line} 行\n{excerpt[:350]}")
-        if slide_spec.chart and (chart_source := sources.get(slide_spec.chart.material_id)) and chart_source.source_url:
-            source_urls.append(chart_source.source_url)
         has_picture = artwork is not None
         role = slide_spec.layout
-        special = outline_roles.get(page) or special_title_role(slide_spec.title)
-        if special in sample_roles and not slide_spec.chart:
-            role = special
-        if role in {"cover", "bullets"} and page == len(spec.slides) and is_closing_title(slide_spec.title):
+        if role == "bullets" and page == len(spec.slides) and is_closing_title(slide_spec.title):
             role = "closing"
-        candidates = sample_roles.get("picture" if has_picture and role == "bullets" else role, ())
-        reference = examples[candidates[max(0, page - 2) % len(candidates)] - 1] if candidates else None
+        reference = reference_slide(examples, deck, page, role, has_picture=has_picture)
         if reference is not None:
             slide_layout = reference.slide_layout
         else:
@@ -234,68 +194,41 @@ def build_deck(
             notes.append("本页联网资料\n" + "\n".join(dict.fromkeys(source_urls)))
         if page == 1 and presentation_examples:
             notes.append("版式及公开演示参考\n" + "\n".join(f"{item.title}\n{item.url}" for item in presentation_examples))
-        if extracts:
-            notes.append("演讲参考材料\n" + "\n\n".join(dict.fromkeys(extracts)))
         if notes and (frame := slide.notes_slide.notes_text_frame) is not None:
             frame.text = "\n\n".join(notes)
         standard = page in standard_pages
         items = [item for item in layouts.text_boxes(slide_spec, theme, has_picture) if item.text]
         chart_position = scale_bounds(layouts.chart_box(theme, has_picture))
-        native_frame = None
         if template is None:
             slide.background.fill.solid()
             cover = layouts.dark_cover(slide_spec, theme)
             slide.background.fill.fore_color.rgb = RGBColor(*(theme.cover_ink if cover else theme.background))
             ink = None
             slots = [(item, None) for item in items]
-            background, palette, samples = None, None, []
-            backplates = []
         else:
-            boxes = [scale_bounds(item.position) for item in items]
             if slide_spec.chart and not has_picture and not standard:
-                chart_position = _authored_asset_frame(reference, deck, boxes, chart=True) or _native_chart_position(slide, deck) or chart_position
+                chart_position = _native_chart_position(slide, deck) or chart_position
             parked = [chart_position] if slide_spec.chart else []
             if has_picture:
-                native_frame = _authored_asset_frame(reference, deck, boxes + parked) if not standard else None
-                parked += [native_frame or scale_bounds(layouts.artwork_box(slide_spec, theme)),
-                           _artwork_credit(slide_spec, theme, scale_bounds, native_frame)]
-            reserved = []
-            if not has_picture and not slide_spec.chart:
-                boxes, reserved = fit_beside_artwork(reference, deck, boxes)
-            samples = (match_slots(reference, deck, items, boxes, parked + reserved, role=role)
+                parked += [scale_bounds(layouts.artwork_box(slide_spec, theme)), scale_bounds(layouts.credit_box(slide_spec, theme))]
+            samples = (match_slots(reference, deck, items, [scale_bounds(item.position) for item in items], parked)
                        if reference is not None and not standard else [None] * len(items))
-            rows = []
-            if reference is not None and not standard and len(items) >= 2:
-                title_region, = match_slots(reference, deck, items[:1], boxes[:1], parked + reserved, role=role)
-                rows = card_regions(reference, deck, role, slide_spec.body + slide_spec.right_body,
-                                    title_region, parked + reserved + ([] if title_region else boxes[:1]))
-                if rows:
-                    samples = [title_region, *(region for region, _, _ in rows)]
-                    boxes = boxes[:1] + [region.bounds for region, _, _ in rows]
-                    items = [items[0], *(replace(items[1], name=name, text=text, bold=name.startswith("card_heading"))
-                                        for _, text, name in rows)]
             protected = parked + [
-                sample.bounds if sample is not None else bounds
-                for sample, bounds in zip(samples, boxes, strict=True)
+                (sample.left, sample.top, sample.width, sample.height) if sample is not None else scale_bounds(item.position)
+                for sample, item in zip(samples, items, strict=True)
             ]
-            apply_visuals(reference, slide, [region for region in samples if region is not None],
-                          protected=protected, canvas=(deck.slide_width, deck.slide_height),
-                          omit_panels=unused_card_panels(reference, deck, role, rows))
-            palette = theme_palette(slide)
-            background = _template_background(slide, deck, palette)
-            backplates = [layer for shape in slide.shapes if shape.name.startswith(ART_PREFIX)
-                          for layer in shape_art(shape, palette)]
-            ink = _readable_ink(background, palette.get("tx1"))
-            accent = _readable_ink(background, style_accent or palette.get("accent1"))
-            if any(sample is not None for sample in samples) or reserved:
+            apply_visuals(reference, slide, {shape.shape_id for shape in samples if shape is not None},
+                          protected=protected, canvas=(deck.slide_width, deck.slide_height))
+            ink = _template_ink(slide, deck)
+            if any(sample is not None for sample in samples):
                 slots = []
-                for item, sample, bounds in zip(items, samples, boxes, strict=True):
-                    shape = reuse_text_shape(slide, reference, sample.shape) if sample is not None else None
+                for item, sample in zip(items, samples, strict=True):
+                    shape = reuse_text_shape(slide, reference, sample) if sample is not None else None
                     if shape is not None:
-                        shape.left, shape.top, shape.width, shape.height = sample.bounds
-                    slots.append((replace(item, position=bounds, color=accent if item.name == "title" else ink), shape))
+                        shape.left, shape.top, shape.width, shape.height = sample.left, sample.top, sample.width, sample.height
+                    slots.append((replace(item, position=scale_bounds(item.position), color=ink), shape))
             else:
-                slots = _place_template_items(slide, items, parked, scale_bounds, deck, ink, accent, standard=standard)
+                slots = _place_template_items(slide, items, parked, scale_bounds, deck, ink, standard=standard)
             used = {shape.shape_id for _, shape in slots if shape is not None}
             for shape in list(slide.placeholders):
                 if shape.shape_id not in used:
@@ -305,20 +238,13 @@ def build_deck(
             if size_override:
                 item = replace(item, font_size=font_sizes[page, item.name])
             sample = samples[index] if template is not None and placeholder is not None else None
-            bounds = (placeholder.left, placeholder.top, placeholder.width, placeholder.height) if placeholder else item.position
-            surface = _region_background(bounds, backplates, background)
-            if surface is not None:
-                item = replace(item, color=_readable_ink(surface, item.color))
             _add_text(slide, item, font_name, placeholder=placeholder, standard_spacing=standard,
-                      sample=sample.shape if sample is not None else None, size_override=size_override,
-                      template_background=surface, palette=palette)
+                      sample=sample, size_override=size_override)
         if slide_spec.chart:
             _add_chart(slide, read_series(sources, slide_spec.chart), theme, has_picture, font_name,
-                       position=chart_position,
-                       palette=(palette | {"accent1": style_accent or palette.get("accent1")}) if palette is not None else None)
+                       position=chart_position, palette=theme_palette(slide) if template is not None else None)
         if has_picture:
-            _add_illustration(slide, slide_spec, theme, artwork, font_name, scale_bounds=scale_bounds, ink=ink,
-                              native_frame=native_frame)
+            _add_illustration(slide, slide_spec, theme, artwork, font_name, scale_bounds=scale_bounds, ink=ink)
 
     clear_example_slides(deck, len(examples))
     with _pending_output(output) as temporary:
@@ -342,31 +268,23 @@ def _typeface(properties, tag) -> str:
     return family.get("typeface", "") if family is not None else ""
 
 
-def _template_background(slide, deck, palette):
-    color = authored_background(slide, deck, palette)
-    if color is not None:
-        return color
-    accent = palette.get("accent1") or (79, 129, 189)
-    color = tuple(round(channel * .12 + 255 * .88) for channel in accent)
-    slide.background.fill.solid()
-    slide.background.fill.fore_color.rgb = RGBColor(*color)
-    return color
-
-
-def _readable_ink(background, preferred):
-    if preferred is not None and color_contrast(preferred, background) >= 4.5:
-        return preferred
-    return max((layouts.COVER_TEXT, (23, 40, 64)), key=lambda color: color_contrast(color, background))
-
-
-def _region_background(bounds, layers, default):
-    x, y, w, h = bounds
-    for layer in reversed(layers):
-        a, b, width, height = layer.bounds
-        if (not layer.ellipse and a <= x and b <= y and x + w <= a + width and y + h <= b + height
-            and (surface := rgb_background(layer.color, layer.pixels)) is not None):
-            return surface
-    return default
+def _template_ink(slide, deck):
+    palette = theme_palette(slide)
+    background, pixels = background_design(slide, palette)
+    if pixels is None and background is None:
+        for shape in slide.shapes:
+            if (shape.name.startswith(ART_PREFIX) and (shape.width or 0) >= .85 * deck.slide_width
+                and (shape.height or 0) >= .85 * deck.slide_height):
+                layers = shape_art(shape, palette)
+                if layers:
+                    background, pixels = layers[0].color, layers[0].pixels
+    if pixels:
+        try:
+            with Image.open(BytesIO(pixels)) as raster:
+                background = ImageStat.Stat(raster.convert("RGB").resize((32, 32))).mean
+        except (OSError, Image.DecompressionBombError):
+            pass
+    return layouts.COVER_TEXT if background and sum(background) / 3 < 115 else (23, 40, 64)
 
 
 def _native_chart_position(slide, deck):
@@ -379,28 +297,7 @@ def _native_chart_position(slide, deck):
     return None
 
 
-def _authored_asset_frame(reference, deck, protected, *, chart=False):
-    if reference is None:
-        return None
-    frames = []
-    for shape in reference.shapes:
-        kind = shape.placeholder_format.type if shape.is_placeholder else None
-        if chart and not (shape.has_chart or kind == PP_PLACEHOLDER.CHART):
-            continue
-        if not chart and not (kind == PP_PLACEHOLDER.PICTURE or is_embedded_picture(shape)):
-            continue
-        box = shape.left, shape.top, shape.width, shape.height
-        if None in box:
-            continue
-        x, y, w, h = box
-        canvas = deck.slide_width, deck.slide_height
-        if (x >= 0 and y >= 0 and x + w <= canvas[0] and y + h <= canvas[1] * (1 if chart else .88)
-            and .12 <= w * h / (canvas[0] * canvas[1]) <= .65 and not overlaps_content(box, protected, canvas)):
-            frames.append(box)
-    return max(frames, key=lambda box: box[2] * box[3], default=None)
-
-
-def _place_template_items(slide, items, parked, scale, deck, ink, accent, *, standard=False):
+def _place_template_items(slide, items, parked, scale, deck, ink, *, standard=False):
     """Fill compatible native placeholders, falling back to a safe content rectangle."""
     body = sorted(
         (shape for shape in slide.placeholders if shape.placeholder_format.type in BODY_TYPES),
@@ -417,7 +314,7 @@ def _place_template_items(slide, items, parked, scale, deck, ink, accent, *, sta
 
     for index, item in enumerate(items):
         shape = title if item.name == "title" else body.pop(0) if body else None
-        fallback = replace(item, position=chosen[index], color=accent if item.name == "title" else ink)
+        fallback = replace(item, position=chosen[index], color=ink)
         if shape is not None:
             bounds = shape.left, shape.top, shape.width, shape.height
             left, top, width, height = bounds
@@ -425,7 +322,7 @@ def _place_template_items(slide, items, parked, scale, deck, ink, accent, *, sta
             if (not standard and 0 <= left and 0 <= top and width > 0 and height > 0 and left + width <= deck.slide_width
                 and top + height <= deck.slide_height and not any(intersects(bounds, other) for other in others)):
                 chosen[index] = bounds
-                placements.append((fallback, shape))
+                placements.append((item, shape))
                 continue
             # The placeholder style can still be used at the fallback geometry.
             shape.left, shape.top, shape.width, shape.height = chosen[index]
@@ -433,7 +330,7 @@ def _place_template_items(slide, items, parked, scale, deck, ink, accent, *, sta
     return placements
 
 
-def _inspect_shape(shape, palette=None) -> ShapeSnapshot:
+def _inspect_shape(shape) -> ShapeSnapshot:
     result = ShapeSnapshot(
         shape_id=shape.shape_id,
         name=shape.name,
@@ -473,44 +370,38 @@ def _inspect_shape(shape, palette=None) -> ShapeSnapshot:
             })
             first = runs[0][0].rPr
             result.font_name = _typeface(first, "a:latin") or None
-            result.color = run_color(first, palette or {})
+            rgb = first.find(qn("a:solidFill") + "/" + qn("a:srgbClr")) if first is not None else None
+            if rgb is not None and len(rgb.get("val", "")) == 6:
+                result.color = tuple(bytes.fromhex(rgb.get("val")))
             result.run_font_sizes = [size for _, size in runs]
             result.font_size_pt = result.run_font_sizes[0] / 100
     return result
 
 
-def inspect_deck(path: Path | BinaryIO, *, page_limit: int | None = None) -> DeckSnapshot:
-    return _deck_snapshot(Presentation(path), page_limit=page_limit)
-
-
-def inspect_template_cover(raw: bytes) -> DeckSnapshot:
-    deck = open_template(raw)
-    if not deck.slides:
-        deck.slides.add_slide(select_layout(deck, "cover", False))
-    return _deck_snapshot(deck, page_limit=1, include_template_art=True)
-
-
-def _deck_snapshot(deck, *, page_limit: int | None = None, include_template_art=False) -> DeckSnapshot:
+def inspect_deck(path: Path | BinaryIO) -> DeckSnapshot:
+    deck = Presentation(path)
     snapshot = DeckSnapshot(width_emu=deck.slide_width, height_emu=deck.slide_height, slides=[])
-    for index, slide in enumerate(deck.slides):
-        if page_limit is not None and index >= page_limit:
-            break
+    for slide in deck.slides:
         palette = theme_palette(slide)
         color, image = background_design(slide, palette)
         shapes = []
         art = {}
         for shape in slide.shapes:
-            state = _inspect_shape(shape, palette)
+            state = _inspect_shape(shape)
             if state.image_sha256:
                 snapshot._images.setdefault(state.image_sha256, shape.image.blob)
             shapes.append(state)
-            has_crop = state.image_sha256 and any((shape.crop_left, shape.crop_top, shape.crop_right, shape.crop_bottom))
-            if state.name.startswith(ART_PREFIX) or is_media(shape.element) or has_crop or (include_template_art and not state.text):
-                if layers := shape_art(shape, palette):
-                    art[state.shape_id] = layers
+            if state.name.startswith(ART_PREFIX):
+                art[state.shape_id] = shape_art(shape, palette)
         page = SlideSnapshot(slide_id=slide.slide_id, shapes=shapes, background=color)
         page._background_image = image
         page._slide_art = art
-        page._master_art = [layer for shape in inherited_art_sources(slide) for layer in shape_art(shape, palette)]
+        layout = slide.slide_layout
+        if slide.element.get("showMasterSp", "1") not in {"0", "false"}:
+            inherited = list(layout.shapes)
+            if layout.element.get("showMasterSp", "1") not in {"0", "false"}:
+                inherited = list(layout.slide_master.shapes) + inherited
+            page._master_art = [layer for shape in inherited if not shape.is_placeholder
+                                for layer in shape_art(shape, palette)]
         snapshot.slides.append(page)
     return snapshot

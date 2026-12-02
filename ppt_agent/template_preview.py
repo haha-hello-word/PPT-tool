@@ -8,8 +8,6 @@ from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.oxml import parse_xml
 from pptx.oxml.ns import qn
 
-from ppt_agent.template_design import group_transform, is_media, transformed_bounds
-
 
 @dataclass(frozen=True)
 class ArtLayer:
@@ -21,40 +19,16 @@ class ArtLayer:
 
 
 def _rgb(element, palette):
-    if element is None:
-        return None
     color = next(element.iter(qn("a:srgbClr"), qn("a:sysClr"), qn("a:schemeClr")), None)
     if color is not None:
         if color.tag == qn("a:schemeClr"):
-            result = palette.get(color.get("val"))
-        else:
-            value = color.get("lastClr", "") if color.tag == qn("a:sysClr") else color.get("val", "")
+            return palette.get(color.get("val"))
+        value = color.get("lastClr", "") if color.tag == qn("a:sysClr") else color.get("val", "")
+        if len(value) == 6:
             try:
-                result = tuple(bytes.fromhex(value)) if len(value) == 6 else None
+                return tuple(bytes.fromhex(value))
             except ValueError:
-                result = None
-        if result is not None:
-            for child in color:
-                raw = child.get("val", "")
-                if not raw.isdecimal():
-                    continue
-                factor = int(raw) / 100000
-                if child.tag == qn("a:lumMod") or child.tag == qn("a:shade"):
-                    result = tuple(round(value * factor) for value in result)
-                elif child.tag == qn("a:lumOff"):
-                    result = tuple(round(value + 255 * factor) for value in result)
-                elif child.tag == qn("a:tint"):
-                    result = tuple(round(value * factor + 255 * (1 - factor)) for value in result)
-            return tuple(max(0, min(255, value)) for value in result)
-    return None
-
-
-def run_color(properties, palette):
-    if properties is not None:
-        for tag in ("a:solidFill", "a:pattFill", "a:gradFill"):
-            color = _rgb(properties.find(qn(tag)), palette)
-            if color is not None:
-                return color
+                pass
     return None
 
 
@@ -85,7 +59,7 @@ def _embedded(element, part):
     # Use only packaged images; previews never follow external template links.
     for blip in element.iter(qn("a:blip")):
         rel = part.rels.get(blip.get(qn("r:embed"), ""))
-        if rel is not None and rel.reltype == RT.IMAGE and not rel.is_external:
+        if rel is not None and not rel.is_external:
             return rel.target_part.blob
     return None
 
@@ -99,25 +73,19 @@ def background_design(slide, palette):
     return None, None
 
 
-def inherited_art_sources(slide):
-    layout = slide.slide_layout
-    if slide.element.get("showMasterSp", "1").lower() in {"0", "false"}:
-        return []
-    owners = [layout.slide_master, layout] if layout.element.get("showMasterSp", "1").lower() not in {"0", "false"} else [layout]
-    return [shape for owner in owners for shape in owner.shapes if not shape.is_placeholder]
-
-
 def shape_art(shape, palette, transform=(0, 0, 1, 1)):
     x, y, width, height = shape.left, shape.top, shape.width, shape.height
     if None in (x, y, width, height) or width <= 0 or height <= 0:
         return []
-    bounds = transformed_bounds(shape, transform)
+    dx, dy, sx, sy = transform
+    bounds = round(dx + x * sx), round(dy + y * sy), round(width * sx), round(height * sy)
     if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
-        child_transform = group_transform(shape, transform)
-        return [layer for child in shape.shapes for layer in shape_art(child, palette, child_transform)] if child_transform else []
-    if shape.shape_type == MSO_SHAPE_TYPE.MEDIA or is_media(shape.element):
-        poster = _embedded(shape.element, shape.part)
-        return [ArtLayer(bounds, pixels=poster)] if poster else []
+        xfrm = shape.element.grpSpPr.xfrm
+        if xfrm is None or xfrm.chOff is None or xfrm.chExt is None or not (xfrm.chExt.cx and xfrm.chExt.cy):
+            return []
+        sub_x, sub_y = sx * width / xfrm.chExt.cx, sy * height / xfrm.chExt.cy
+        sub_transform = (bounds[0] - xfrm.chOff.x * sub_x, bounds[1] - xfrm.chOff.y * sub_y, sub_x, sub_y)
+        return [layer for child in shape.shapes for layer in shape_art(child, palette, sub_transform)]
     if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
         pixels = _embedded(shape.element, shape.part)
         crop = (shape.crop_left, shape.crop_top, shape.crop_right, shape.crop_bottom)

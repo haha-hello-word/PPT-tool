@@ -6,7 +6,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import sqlite3
 from tempfile import NamedTemporaryFile
@@ -17,29 +17,12 @@ from pptx import Presentation
 from pptx.enum.shapes import PP_PLACEHOLDER
 
 from ppt_agent.planner import ApiPlanner, PlanningError
-from ppt_agent.schemas import TemplateRanking
+from ppt_agent.schemas import TemplateCategoryRecommendation, TemplateRanking
+from ppt_agent.template_catalog import PILOT_TEMPLATES, UNCATEGORIZED
 
 PRESENTATION_TYPE = b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
 TEMPLATE_TYPE = b"application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"
 TEMPLATE_EXTENSIONS = {".pptx", ".potx"}
-STYLE_KEYWORDS = {
-    "卡通校园": ("卡通", "开学", "校园", "课件", "教学", "插画", "教育"),
-    "人物演讲": ("雷军", "人物", "演讲", "路演", "竞选", "自我介绍"),
-    "学术答辩": ("学术", "答辩", "论文", "科研", "实验", "研究"),
-    "商务汇报": ("商务", "汇报", "商业计划", "融资", "工作总结", "运营", "财务", "品牌"),
-    "科技产品": ("科技", "产品", "蓝色科技", "人工智能", "工程", "数字化"),
-}
-STYLE_MARK = "[风格:{}]"
-
-
-def template_style(name: str, keywords: str = "") -> str:
-    for label in STYLE_KEYWORDS:
-        if STYLE_MARK.format(label) in keywords:
-            return label
-    value = name + " " + keywords
-    matches = {label: sum(len(word) for word in words if word in value) for label, words in STYLE_KEYWORDS.items()}
-    best = max(matches, key=matches.get)
-    return best if matches[best] else "未分类"
 
 
 def open_template(raw: bytes):
@@ -78,14 +61,23 @@ class Template:
     layouts: tuple[str, ...]
     keywords: str
     source_path: str = ""
+    slide_count: int = 0
 
     @property
-    def style(self) -> str:
-        return template_style(self.name, self.keywords)
+    def category(self):
+        return self._pilot_metadata[0]
+
+    @property
+    def display_name(self):
+        return self._pilot_metadata[1]
+
+    @property
+    def _pilot_metadata(self):
+        return PILOT_TEMPLATES.get(self.name + ".pptx", (UNCATEGORIZED, self.name))
 
     def model_info(self) -> dict:
-        return {"id": self.id, "name": self.name, "layouts": self.layouts, "keywords": self.keywords[:600],
-                "style": self.style}
+        return {"id": self.id, "name": self.display_name, "category": self.category,
+                "layouts": self.layouts, "keywords": self.keywords[:600]}
 
 
 def _tokens(text: str) -> set[str]:
@@ -112,27 +104,11 @@ class TemplateLibrary:
             """)
             if "source_path" not in {column[1] for column in db.execute("PRAGMA table_info(templates)")}:
                 db.execute("ALTER TABLE templates ADD COLUMN source_path TEXT NOT NULL DEFAULT ''")
+            if "slide_count" not in {column[1] for column in db.execute("PRAGMA table_info(templates)")}:
+                db.execute("ALTER TABLE templates ADD COLUMN slide_count INTEGER NOT NULL DEFAULT 0")
 
     def import_file(self, path: Path, keywords: str = "") -> Template:
         return self._register(path, keywords)
-
-    def import_archive(self, path: Path, keywords: str = "") -> tuple[list[Template], list[str]]:
-        entries, errors = [], []
-        try:
-            with ZipFile(path) as archive:
-                for item in archive.infolist():
-                    member = PurePosixPath(item.filename.replace("\\", "/"))
-                    if (item.is_dir() or member.suffix.lower() not in TEMPLATE_EXTENSIONS
-                        or member.name.startswith(("~$", "._")) or "__MACOSX" in member.parts):
-                        continue
-                    tokens = " ".join([keywords, *member.parent.parts]).strip()
-                    try:
-                        entries.append(self._register_bytes(Path(member.name), archive.read(item), tokens))
-                    except (OSError, ValueError, BadZipFile, RuntimeError, NotImplementedError) as exc:
-                        errors.append(f"{member.name}：{exc}")
-        except BadZipFile as exc:
-            raise ValueError("请选择可解压的 ZIP 模板包") from exc
-        return entries, errors
 
     def scan(self) -> tuple[int, list[str]]:
         """Discover files in place, leaving managed copies and PowerPoint lock files alone."""
@@ -156,9 +132,7 @@ class TemplateLibrary:
     def _register(self, path: Path, keywords: str, source_path: str = "") -> Template:
         if path.suffix.lower() not in TEMPLATE_EXTENSIONS:
             raise ValueError("模板库支持 .pptx 和 .potx")
-        return self._register_bytes(path, path.read_bytes(), keywords, source_path)
-
-    def _register_bytes(self, path: Path, raw: bytes, keywords: str, source_path: str = "") -> Template:
+        raw = path.read_bytes()
         digest = sha256(raw).hexdigest()
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -173,14 +147,15 @@ class TemplateLibrary:
                         self._write_asset(target, raw)
                 elif self._asset_path(known).is_file():
                     source_path = known.source_path
-                previous = known.keywords
-                if any(STYLE_MARK.format(label) in keywords for label in STYLE_KEYWORDS):
-                    previous = re.sub(r"\[风格:[^\]]+\]", "", previous)
-                merged = " ".join(dict.fromkeys((previous + " " + keywords).split()))
+                merged = " ".join(dict.fromkeys((known.keywords + " " + keywords).split()))
                 if (merged, source_path) != (known.keywords, known.source_path):
                     db.execute("UPDATE templates SET keywords = ?, source_path = ? WHERE id = ?",
                                (merged, source_path, digest))
-                return self._entry((*old[:5], merged, source_path))
+                slide_count = known.slide_count
+                if not slide_count:
+                    slide_count = len(open_template(raw).slides)
+                    db.execute("UPDATE templates SET slide_count = ? WHERE id = ?", (slide_count, digest))
+                return self._entry((*old[:5], merged, source_path, slide_count))
             deck = open_template(raw)
             layouts = tuple(dict.fromkeys(
                 layout.name for master in deck.slide_masters for layout in master.slide_layouts
@@ -194,11 +169,13 @@ class TemplateLibrary:
             filename = f"{digest}{path.suffix.lower()}"
             if not source_path:
                 self._write_asset(self.assets / filename, raw)
-            db.execute("INSERT INTO templates VALUES (?, ?, ?, ?, ?, ?, ?)", (
+            slide_count = len(deck.slides)
+            db.execute("INSERT INTO templates VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (
                 digest, path.stem, filename, len(deck.slide_masters), json.dumps(layouts, ensure_ascii=False),
-                keywords, source_path,
+                keywords, source_path, slide_count,
             ))
-            return Template(digest, path.stem, filename, len(deck.slide_masters), layouts, keywords, source_path)
+            return Template(digest, path.stem, filename, len(deck.slide_masters), layouts, keywords, source_path,
+                            slide_count)
 
     def _write_asset(self, target: Path, raw: bytes) -> None:
         with NamedTemporaryFile(dir=self.assets, delete=False) as file:
@@ -211,24 +188,48 @@ class TemplateLibrary:
 
     @staticmethod
     def _entry(row) -> Template:
-        key, name, filename, masters, layouts, keywords, source_path = row
-        return Template(key, name, filename, masters, tuple(json.loads(layouts)), keywords, source_path)
+        key, name, filename, masters, layouts, keywords, source_path, slide_count = row
+        return Template(key, name, filename, masters, tuple(json.loads(layouts)), keywords, source_path, slide_count)
+
+    def recommend_category(self, topic: str, audience: str, planner: ApiPlanner) -> TemplateCategoryRecommendation:
+        categories: dict[str, list[str]] = {}
+        for entry in self.search(""):
+            if entry.category != UNCATEGORIZED:
+                examples = categories.setdefault(entry.category, [])
+                if len(examples) < 3:
+                    examples.append(entry.display_name)
+        if not categories:
+            raise PlanningError("当前模板库暂无已分类模板")
+        recommendation = planner.ask(
+            "recommend_template_category",
+            "依据演示主题、受众和模板示例，选择一个最适合的现有分类。"
+            "category 必须与给出的分类名完全一致。reason 用一句中文说明理由，不代替用户选择具体模板。",
+            {"topic": topic, "audience": audience, "categories": categories},
+            TemplateCategoryRecommendation,
+        )
+        if recommendation.category not in categories:
+            raise PlanningError("在线模型返回了模板库中不存在的分类")
+        return recommendation
 
     def search(
-        self, query: str, *, planner: ApiPlanner | None = None, context: str = "", online_failure=None,
-        style: str | None = None,
+        self, query: str, *, category: str | None = None, planner: ApiPlanner | None = None, context: str = "",
+        online_failure=None,
     ) -> list[Template]:
         terms = _tokens(query)
         with closing(sqlite3.connect(self.database)) as db:
             entries = [self._entry(row) for row in db.execute("SELECT * FROM templates ORDER BY name, id")]
-        entries = [entry for entry in entries if self._asset_path(entry).is_file() and (not style or entry.style == style)]
+        entries = [entry for entry in entries if self._asset_path(entry).is_file()
+                   and (category is None or entry.category == category)]
 
         def score(entry):
-            title = sum(len(word) for word in terms & _tokens(entry.name))
-            detail = sum(len(word) for word in terms & _tokens(entry.keywords + " " + " ".join(entry.layouts)))
+            title = sum(len(word) for word in terms & _tokens(entry.name + " " + entry.display_name))
+            detail = sum(len(word) for word in terms & _tokens(
+                entry.keywords + " " + entry.category + " " + " ".join(entry.layouts)))
             return 3 * title + detail
 
         entries = sorted(entries, key=score, reverse=True)
+        if terms and category is not None:
+            entries = [entry for entry in entries if score(entry)]
         if planner is None or not query.strip() or len(entries) < 2:
             return entries
         candidates = entries[:12]

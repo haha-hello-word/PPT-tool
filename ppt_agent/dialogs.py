@@ -4,18 +4,16 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from io import BytesIO
-import webbrowser
 
 from PIL import Image, ImageDraw, ImageTk
 
 from ppt_agent import workflow
-from ppt_agent.media import IMAGE_EXTENSIONS, Illustration, SearchImage, fetch_illustration, normalize_image, search_china_images
+from ppt_agent.media import IMAGE_EXTENSIONS, Illustration, SearchImage, fetch_illustration, normalize_image
 from ppt_agent.mcp_tools import call_tools
-from ppt_agent.planner import ApiPlanner, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
-from ppt_agent.pptx_io import inspect_template_cover
-from ppt_agent.qa import make_preview
-from ppt_agent.template_profile import describe_template
-from ppt_agent.templates import STYLE_KEYWORDS, STYLE_MARK, TemplateLibrary
+from ppt_agent.planner import ApiPlanner, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL, PlanningError
+from ppt_agent.templates import TemplateLibrary
+from ppt_agent.template_catalog import CATEGORIES, PILOT_LIBRARY, PILOT_OUTPUT, UNCATEGORIZED
+from ppt_agent.template_native import inspect_template, pin_template
 from ppt_agent.themes import THEMES
 
 
@@ -81,7 +79,7 @@ def open_model_dialog(app):
 
     def apply(from_environment=False):
         try:
-            planner = ApiPlanner.from_environment() if from_environment else ApiPlanner.configure(
+            planner = ApiPlanner.from_environment(user_environment=True) if from_environment else ApiPlanner.configure(
                 base.get(), model.get(), secret.get(),
             )
         except ValueError as exc:
@@ -172,24 +170,21 @@ class ImageDialog:
         self.pages.bind("<<ComboboxSelected>>", lambda _: self.change_page())
         ttk.Button(inputs, text="移除此页配图", command=self.remove).pack(side="left")
         self.keyword = tk.StringVar()
-        self.can_search = app.mode.get() != "离线回放"
         search = ttk.Frame(frame)
-        if self.can_search:
+        if app.is_online:
             search.pack(fill="x", pady=8)
-        ttk.Entry(search, width=24, textvariable=self.keyword).pack(side="left", padx=(0, 5))
-        ttk.Button(search, text="搜索中国图片", command=self.search).pack(side="left", padx=2)
-        ttk.Button(search, text="搜索 Commons", command=lambda: self.search(chinese=False)).pack(side="left", padx=2)
+        ttk.Entry(search, width=35, textvariable=self.keyword).pack(side="left", padx=(0, 5))
+        ttk.Button(search, text="搜索 Commons", command=self.search).pack(side="left", padx=2)
         if app.online_ready:
             ttk.Button(search, text="按大纲推荐并搜索", command=self.suggest).pack(side="left", padx=2)
         self.matches = tk.Listbox(frame, width=67, height=5, exportselection=False)
-        if self.can_search:
+        if app.is_online:
             self.matches.pack(fill="x")
         self.matches.bind("<Double-1>", lambda _: self.preview_result())
         options = ttk.Frame(frame)
         options.pack(fill="x", pady=6)
-        if self.can_search:
+        if app.is_online:
             ttk.Button(options, text="预览搜索结果", command=self.preview_result).pack(side="left", padx=(0, 5))
-            ttk.Button(options, text="打开图片来源", command=self.open_result).pack(side="left", padx=(0, 5))
         ttk.Button(options, text="选择本地图片", command=self.local_file).pack(side="left")
         local = [item.illustration for item in self.sources.values() if item.illustration]
         self.material_pictures = local
@@ -229,8 +224,8 @@ class ImageDialog:
         self.preview.configure(image=self.display_image, text="")
         self.caption.set(" · ".join(part for part in (illustration.label, illustration.credit) if part))
 
-    def _search(self, query, planner=None, *, chinese=True):
-        if self.app.busy or not self.can_search:
+    def _search(self, query, planner=None):
+        if self.app.busy or not self.app.is_online:
             return
         page, topic, outline = self.page, self.app.brief_vars["topic"].get(), self.outline
         try:
@@ -241,9 +236,6 @@ class ImageDialog:
 
         def work():
             chosen = workflow.suggest_visual_query(planner, outline, page, topic) if planner else query
-            self.app.guard_credentials(chosen)
-            if chinese:
-                return chosen, search_china_images(chosen)
             payload, = call_tools([("search_slide_images", {"query": chosen})])
             return chosen, [SearchImage.model_validate(image) for image in payload["images"]]
 
@@ -255,13 +247,13 @@ class ImageDialog:
             self.matches.delete(0, "end")
             for image in self.results:
                 self.matches.insert("end", f"{image.title}  ·  {image.license}")
-            self.caption.set(f"找到 {len(self.results)} 张图片，选择后预览" if self.results else "没有找到合适结果，可换成更具体的主题、地点或机构")
+            self.caption.set(f"找到 {len(self.results)} 张图片，选择后预览" if self.results else "没有找到合适结果，可换成更具体的英文关键词")
             self.app.status.set("图片搜索完成")
 
-        self.app._submit("正在检索中国网站图片…" if chinese else "正在查询 Wikimedia Commons…", work, done)
+        self.app._submit("正在查询 Wikimedia Commons…", work, done)
 
-    def search(self, *, chinese=True):
-        self._search(self.keyword.get().strip(), chinese=chinese)
+    def search(self):
+        self._search(self.keyword.get().strip())
 
     def suggest(self):
         if self.app.busy or not self.app.online_ready:
@@ -275,7 +267,7 @@ class ImageDialog:
 
     def preview_result(self):
         selection = self.matches.curselection()
-        if self.app.busy or not self.can_search or not selection:
+        if self.app.busy or not self.app.is_online or not selection:
             return
         item = self.results[selection[0]]
         page = self.page
@@ -286,11 +278,6 @@ class ImageDialog:
                 self.app.status.set("图片预览已就绪")
 
         self.app._submit("正在下载获选图片预览…", lambda: fetch_illustration(item), done)
-
-    def open_result(self):
-        selection = self.matches.curselection()
-        if selection:
-            webbrowser.open(str(self.results[selection[0]].source_url))
 
     def local_file(self):
         if self.app.busy:
@@ -314,56 +301,6 @@ class ImageDialog:
     def remove(self):
         self.app.set_illustration(self.page, None)
         self.show(None)
-
-
-def open_research_dialog(app):
-    if not app.outline:
-        return
-    items = [source for source in app.outline[1].values() if source.source_url]
-    if not items:
-        return
-    window = tk.Toplevel(app.root)
-    window.title("联网文字与数据资料")
-    window.transient(app.root)
-    frame = ttk.Frame(window, padding=14)
-    frame.pack(fill="both", expand=True)
-    matches = tk.Listbox(frame, width=76, height=7, exportselection=False)
-    matches.pack(fill="x")
-    detail = tk.Text(frame, width=76, height=9, wrap="word", state="disabled")
-    detail.pack(fill="both", expand=True, pady=6)
-    buttons = ttk.Frame(frame)
-    buttons.pack(fill="x")
-
-    def selected():
-        index = matches.curselection()
-        return items[index[0]] if index else items[0]
-
-    def display(_=None):
-        source = selected()
-        app._text(detail, source.text + "\n\n" + source.source_url)
-        save.state(["!disabled" if source.path.suffix == ".csv" else "disabled"])
-
-    def save_csv():
-        source = selected()
-        if source.path.suffix != ".csv":
-            return
-        name = filedialog.asksaveasfilename(parent=window, defaultextension=".csv", initialfile=source.path.name,
-                                            filetypes=[("CSV 数据", "*.csv")])
-        if name:
-            try:
-                Path(name).write_text(source.text, encoding="utf-8-sig")
-            except OSError as exc:
-                app._error(exc)
-
-    ttk.Button(buttons, text="打开来源网页", command=lambda: webbrowser.open(selected().source_url)).pack(side="left")
-    save = ttk.Button(buttons, text="保存数据 CSV…", command=save_csv)
-    save.pack(side="left", padx=6)
-    for item in items:
-        category = "数据" if item.path.suffix == ".csv" else "文字"
-        matches.insert("end", f"{category} · {item.source_publisher or '网页'} · {item.source_title or item.path.stem}")
-    matches.selection_set(0)
-    matches.bind("<<ListboxSelect>>", display)
-    display()
 
 
 def open_font_dialog(app):
@@ -435,13 +372,15 @@ def open_font_dialog(app):
 
 
 class TemplateDialog:
+    PICK_CATEGORY = "请选择分类"
+
     def __init__(self, app, *, on_adopt=None):
         self.app = app
         self.on_adopt = on_adopt or app.set_template
+        self.is_generation = on_adopt is None
         self.entries = []
-        self.thumbnails = []
         self.window = window = tk.Toplevel(app.root)
-        window.title("为当前文稿套用模板" if on_adopt else "选择风格和 PPT 模板")
+        window.title("为当前文稿套用模板" if on_adopt else "本地 PPT 模板库")
         window.transient(app.root)
         frame = ttk.Frame(window, padding=14)
         frame.pack(fill="both", expand=True)
@@ -452,38 +391,41 @@ class TemplateDialog:
         ttk.Button(actions, text="选择模板工作区…", command=self.change_directory).pack(side="left")
         ttk.Button(actions, text="扫描工作区", command=lambda: self.refresh(scan=True)).pack(side="left", padx=(4, 0))
         ttk.Button(actions, text="导入 PPT 模板…", command=self.import_files).pack(side="left", padx=4)
-        ttk.Button(actions, text="导入模板 ZIP…", command=lambda: self.import_files(archive=True)).pack(side="left", padx=4)
+        self.tags = tk.StringVar()
+        ttk.Entry(actions, textvariable=self.tags, width=16).pack(side="left", padx=4)
+        ttk.Label(actions, text="可选导入标签").pack(side="left")
         row = ttk.Frame(frame)
         row.pack(fill="x", pady=5)
-        ttk.Label(row, text="风格").pack(side="left")
-        self.style = tk.StringVar(value="全部模板")
-        picker = ttk.Combobox(row, textvariable=self.style, state="readonly", width=13,
-                              values=("全部模板", *STYLE_KEYWORDS, "未分类"))
-        picker.pack(side="left", padx=5)
-        picker.bind("<<ComboboxSelected>>", lambda _: self.refresh())
         self.query = tk.StringVar()
-        ttk.Entry(row, textvariable=self.query, width=25).pack(side="left")
+        ttk.Entry(row, textvariable=self.query, width=34).pack(side="left")
+        self.category = tk.StringVar(value=self.PICK_CATEGORY if self.is_generation else "全部")
+        self.category_picker = ttk.Combobox(row, textvariable=self.category,
+                                            values=(self.PICK_CATEGORY, *CATEGORIES, UNCATEGORIZED, "全部"),
+                                            state="readonly", width=17)
+        self.category_picker.pack(side="left", padx=4)
+        self.category_picker.bind("<<ComboboxSelected>>", lambda _: self.refresh())
         self.online = tk.BooleanVar(value=False)
         if app.online_ready:
             ChoiceCheckbutton(row, text="用在线模型优化排序", variable=self.online).pack(side="left", padx=6)
             ttk.Label(frame, text="在线排序会发送关键词、大纲标题和候选模板的名称、标签与版式。",
                       wraplength=590).pack(anchor="w")
         ttk.Button(row, text="搜索", command=self.refresh).pack(side="right")
-        self.cards = ttk.Frame(frame)
-        self.cards.pack(fill="x", pady=(2, 8))
-        self.matches = tk.Listbox(frame, height=5, width=76, exportselection=False)
+        self.matches = tk.Listbox(frame, height=8, width=76, exportselection=False)
         self.matches.pack(fill="both", expand=True)
         self.matches.bind("<Double-1>", lambda _: self.adopt())
         self.note = tk.StringVar()
         ttk.Label(frame, textvariable=self.note, wraplength=590).pack(anchor="w", pady=7)
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x")
-        ttk.Button(buttons, text="检查模板适配", command=self.review_adaptation).pack(side="left", padx=(0, 5))
-        if on_adopt is None and app.mode.get() == "离线回放":
-            ttk.Button(buttons, text="使用回放配色", command=self.use_builtin).pack(side="left")
+        if on_adopt is None:
+            ttk.Button(buttons, text="改用内置风格", command=self.use_builtin).pack(side="left")
+            if app.online_ready:
+                ttk.Button(buttons, text="按主题和受众推荐", command=lambda: self.refresh(recommend=True)).pack(
+                    side="left", padx=4)
+        ttk.Button(buttons, text="预览所选模板", command=self.preview).pack(side="left", padx=4)
         ttk.Button(buttons, text="采用所选模板", style="Primary.TButton", command=self.adopt).pack(side="right")
         window.grab_set()
-        self.refresh(scan_if_empty=True)
+        self.refresh(scan_if_empty=True, recommend=self.is_generation)
 
     def change_directory(self):
         if self.app.busy:
@@ -492,107 +434,80 @@ class TemplateDialog:
         if path:
             self.app.template_directory = Path(path)
             self.location.set(path)
-            self.refresh(scan=True)
+            if self.is_generation:
+                self.category.set(self.PICK_CATEGORY)
+            self.refresh(scan=True, recommend=self.is_generation)
 
-    def _show(self, results, note, previews):
+    def _show(self, results, note):
         if not self.window.winfo_exists():
             return
         self.entries = results
         self.matches.delete(0, "end")
         for entry in results:
-            self.matches.insert("end", f"{entry.name}  ·  {entry.style} · {len(entry.layouts)} 种版式")
-        for widget in self.cards.winfo_children():
-            widget.destroy()
-        self.thumbnails = []
-        for index, image in enumerate(previews):
-            card = ttk.Frame(self.cards)
-            card.grid(row=index // 3, column=index % 3, padx=4, pady=3, sticky="nw")
-            preview = ImageTk.PhotoImage(image, master=self.window) if image else None
-            if preview:
-                self.thumbnails.append(preview)
-            properties = {"image": preview, "compound": "top"} if preview else {}
-            ttk.Button(card, text=results[index].name[:18], command=lambda i=index: self.select_result(i),
-                       **properties).pack()
-        if results:
-            self.select_result(0)
-        filtered = self.style.get() in STYLE_KEYWORDS
-        count = f"当前风格有 {len(results)} 套，首批目标为 5 套。" if filtered else f"找到 {len(results)} 套模板。"
-        default = (count + " 点击缩略图或列表选择模板。" if results else
-                   "这个风格暂无匹配模板。请选择其他风格，或导入 .pptx、.potx 或 ZIP 模板包。")
+            pages = f"{entry.slide_count} 页" if entry.slide_count else "页数待扫描"
+            self.matches.insert("end", f"{entry.category}  ·  {entry.display_name}  ·  {pages}")
+        default = (f"找到 {len(results)} 套模板，选择一套用于候选 PPT" if results else
+                   "没有找到模板。可将 .pptx 或 .potx 放入工作区后扫描，也可直接导入文件。")
         self.note.set(note or default)
 
-    def select_result(self, index):
-        self.matches.selection_clear(0, "end")
-        self.matches.selection_set(index)
-        self.matches.see(index)
-
-    def _previews(self, library, entries, settings):
-        previews = []
-        for entry in entries[:5]:
-            try:
-                snapshot = inspect_template_cover(library.read(entry))
-                image, _ = make_preview(snapshot, snapshot.slides[0].slide_id, **settings)
-                image.thumbnail((173, 98))
-            except (OSError, ValueError, KeyError):
-                image = None
-            previews.append(image)
-        return previews
-
-    def _font(self):
-        try:
-            return self.app._font()
-        except (OSError, ValueError):
-            return {"font_path": None, "font_index": 0}
-
-    def import_files(self, *, archive=False):
+    def import_files(self):
         if self.app.busy:
             return
-        if archive:
-            name = filedialog.askopenfilename(parent=self.window, title="导入模板 ZIP", filetypes=[("ZIP 模板包", "*.zip")])
-            names = (name,) if name else ()
-        else:
-            names = filedialog.askopenfilenames(parent=self.window, filetypes=[
-                ("PowerPoint 模板和文稿", ("*.pptx", "*.potx")), ("所有文件", "*"),
-            ])
+        names = filedialog.askopenfilenames(parent=self.window, filetypes=[
+            ("PowerPoint 模板和文稿", ("*.pptx", "*.potx")), ("所有文件", "*"),
+        ])
         if not names:
             return
-        root, style, settings = self.app.template_directory, self.style.get(), self._font()
-        keywords = STYLE_MARK.format(style) if style in STYLE_KEYWORDS and not archive else ""
+        root, keywords = self.app.template_directory, self.tags.get().strip()
 
         def work():
             library = TemplateLibrary(root)
-            valid, errors = 0, []
+            imported, errors = [], []
             for value in names:
                 try:
-                    if archive:
-                        entries, rejected = library.import_archive(Path(value))
-                        valid += len(entries)
-                        errors.extend(rejected)
-                    else:
-                        library.import_file(Path(value), keywords)
-                        valid += 1
+                    imported.append(library.import_file(Path(value), keywords))
                 except (OSError, ValueError) as exc:
                     errors.append(f"{Path(value).name}：{exc}")
-            note = f"已登记 {valid} 个文件。"
+            note = f"已登记 {len(imported)} 个文件。"
             if errors:
                 note += f" {len(errors)} 个导入失败：{errors[0]}"
-            entries = library.search("", style=style if style != "全部模板" and not archive else None)
-            return entries, note, self._previews(library, entries, settings)
+            if not imported:
+                return None, note, []
+            return imported[-1], note, library.search("", category=imported[-1].category)
 
         def done(result):
-            if self.window.winfo_exists():
-                if archive:
-                    self.style.set("全部模板")
-                self._show(*result)
+            if not self.window.winfo_exists():
+                return
+            entry, note, entries = result
+            if entry is None:
+                self.note.set(note)
+                return
+            self.category.set(entry.category)
+            self.query.set("")
+            self._show(entries, note)
+            index = next(i for i, item in enumerate(entries) if item.id == entry.id)
+            self.matches.selection_set(index)
+            self.matches.see(index)
 
-        self.app._submit("正在导入模板并生成缩略图…", work, done)
+        self.app._submit("正在整理本地模板库…", work, done)
 
-    def refresh(self, *, scan=False, scan_if_empty=False):
+    def refresh(self, *, scan=False, scan_if_empty=False, recommend=False):
         if self.app.busy:
             return
         root, query = self.app.template_directory, self.query.get().strip()
-        style, settings = self.style.get(), self._font()
-        filter_style = None if style == "全部模板" else style
+        selection = self.category.get()
+        category = selection if selection not in ("全部", self.PICK_CATEGORY) else None
+        topic = self.app.brief_vars["topic"].get().strip()
+        audience = self.app.brief_vars["audience"].get().strip()
+        recommender = self.app._planner() if recommend and topic and audience and self.app.online_ready else None
+        recommendation_note = ""
+        if recommend and recommender is None:
+            if not topic or not audience:
+                recommendation_note = "请先填写主题和受众以获得推荐，也可以手动选择分类。"
+            elif self.app.online_planner is None:
+                recommendation_note = "未配置在线 API，可在「模型设置」加载配置，或手动选择分类。"
+            else:
+                recommendation_note = "当前处于离线模式，可手动选择模板分类。"
         planner = None
         if self.online.get() and self.app.online_ready and not (scan or scan_if_empty):
             planner = self.app._planner()
@@ -601,41 +516,84 @@ class TemplateDialog:
 
         def work():
             library = TemplateLibrary(root)
-            if scan or (scan_if_empty and not library.search("")):
+            note = recommendation_note
+            if scan or (scan_if_empty and (root.resolve() == PILOT_LIBRARY.resolve() or not library.search(""))):
                 count, errors = library.scan()
-                note = f"扫描识别 {count} 个文件。" if count else "当前文件夹没有可用的 .pptx 或 .potx 模板。"
+                scan_note = f"扫描识别 {count} 个文件。" if count else "当前文件夹没有可用的 .pptx 或 .potx 模板。"
                 if errors:
-                    note += f" {len(errors)} 个文件或目录无法读取。{errors[0]}"
-                entries = library.search(query, style=filter_style)
-                return entries, note, self._previews(library, entries, settings)
+                    scan_note += f" {len(errors)} 个文件或目录无法读取。{errors[0]}"
+                note = f"{note} {scan_note}".strip()
+            if recommender is not None:
+                try:
+                    recommendation = library.recommend_category(topic, audience, recommender)
+                except PlanningError as exc:
+                    note = f"未能推荐分类，可手动选择。{exc}"
+                else:
+                    chosen = recommendation.category
+                    entries = library.search("", category=chosen)
+                    return entries, f"推荐分类：{chosen}。{recommendation.reason}", chosen
+            if selection == self.PICK_CATEGORY:
+                return [], note or "请先选择一个分类。选择「全部」可浏览整个模板库。", None
             errors = []
-            entries = library.search(query, planner=planner, context=context, online_failure=errors.append, style=filter_style)
-            return entries, ("在线排序暂时不可用，已显示本地排序。" if errors else ""), self._previews(library, entries, settings)
+            entries = library.search(query, category=category, planner=planner, context=context,
+                                     online_failure=errors.append)
+            return entries, ("在线排序暂时不可用，已显示本地排序。" if errors else note), None
 
-        status = "正在扫描模板工作区…" if scan or scan_if_empty else "正在搜索本地模板…"
-        self.app._submit(status, work, lambda result: self._show(*result))
+        def done(result):
+            if not self.window.winfo_exists():
+                return
+            entries, note, chosen = result
+            if chosen is not None:
+                self.category.set(chosen)
+                self.query.set("")
+            self._show(entries, note)
+
+        status = ("正在根据主题和受众推荐模板分类…" if recommender else
+                  "正在扫描模板工作区…" if scan or scan_if_empty else "正在搜索本地模板…")
+        self.note.set(status)
+        self.app._submit(status, work, done)
+
+    def preview(self):
+        selected = self.matches.curselection()
+        if self.app.busy or not selected:
+            return
+        entry = self.entries[selected[0]]
+        root = self.app.template_directory
+        directory = PILOT_OUTPUT / "previews" / entry.id
+
+        def work():
+            raw = TemplateLibrary(root).read(entry)
+            directory.mkdir(parents=True, exist_ok=True)
+            cached = sorted(directory.glob("slide-*.png"))
+            if (directory / "complete").is_file() and cached:
+                return cached
+            source = pin_template(raw, directory)
+            _, _, images = inspect_template(source, directory, previews_only=True)
+            (directory / "complete").touch()
+            return list(images.values())
+
+        def done(paths):
+            if not self.window.winfo_exists():
+                return
+            window = tk.Toplevel(self.window)
+            window.title(entry.display_name)
+            window.transient(self.window)
+            window.preview_images = []
+            for path in paths:
+                with Image.open(path) as raster:
+                    raster.thumbnail((320, 250))
+                    photo = ImageTk.PhotoImage(raster, master=window)
+                window.preview_images.append(photo)
+                ttk.Label(window, text=f"原模板第 {int(path.stem.split('-')[-1])} 页", image=photo,
+                          compound="top").pack(side="left", padx=6, pady=8)
+
+        self.app._submit("正在生成原模板页面预览…", work, done)
 
     def adopt(self):
         found = self.matches.curselection()
         if not self.app.busy and found:
             self.window.destroy()
             self.on_adopt(self.app.template_directory, self.entries[found[0]])
-
-    def review_adaptation(self):
-        found = self.matches.curselection()
-        if self.app.busy or not found:
-            return
-        entry, directory = self.entries[found[0]], self.app.template_directory
-
-        def work():
-            return describe_template(TemplateLibrary(directory).read(entry), entry.name, style=entry.style)
-
-        def done(profile):
-            if self.window.winfo_exists():
-                self.note.set(profile.summary())
-                self.app.status.set("模板适配检查完成")
-
-        self.app._submit("正在分析模板页、可编辑文字区和媒体…", work, done)
 
     def use_builtin(self):
         if not self.app.busy:
